@@ -178,8 +178,8 @@ public sealed class PaperBuilder
         blocks.Add(new Heading("Ý kiến và bảo lưu của khách hàng"));
         blocks.Add(new Para(S(r, "reservations") ?? "Không có."));
         blocks.Add(new Heading("Xác nhận"));
-        blocks.Add(new Para(k.Statement));
-        if (k.Reason != null) blocks.Add(new Para((k.Decision == "reject" ? "Lý do từ chối: " : "Ghi chú xác nhận: ") + k.Reason));
+        blocks.Add(new Para(k.Statement, KeepNext: true));
+        if (k.Reason != null) blocks.Add(new Para((k.Decision == "reject" ? "Lý do từ chối: " : "Ghi chú xác nhận: ") + k.Reason, KeepNext: true));
         blocks.Add(new Signatures(new List<(string, string?, string?, string?)>
         {
             ("Người thực hiện", S(r, "technician"), null, null),

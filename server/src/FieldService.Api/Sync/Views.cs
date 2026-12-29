@@ -23,8 +23,9 @@ public static class Views
         b.InvoiceNumber, b.InvoiceDate, b.Note, b.Version,
     };
 
-    public static object RunView(ExtractionRun r) => new
+    public static object RunView(ExtractionRun r, CaptureBundle? cap = null) => new
     {
+        cap?.AudioAttachmentId, cap?.ImageAttachmentId, cap?.ManualText,
         r.Id, r.CaptureId, r.WorkOrderId, r.Status, r.Provider, r.ProviderVersion, r.IsFixture, r.Transcript, r.OcrText, draft = r.DraftJson == null ? (JsonElement?)null : Raw(r.DraftJson),
         warnings = Raw(r.WarningsJson), review = r.ReviewJson == null ? (JsonElement?)null : Raw(r.ReviewJson), r.CreatedAt, r.FinishedAt, r.ReviewedAt,
     };
@@ -52,6 +53,7 @@ public static class Views
         var media = await By(db.Attachments.Where(x => wid.Contains(x.WorkOrderId)), x => x.WorkOrderId);
         var consents = await By(db.Consents.Where(x => wid.Contains(x.WorkOrderId)), x => x.WorkOrderId);
         var runs = await By(db.ExtractionRuns.Where(x => wid.Contains(x.WorkOrderId)), x => x.WorkOrderId);
+        var caps = (await By(db.CaptureBundles.Where(x => wid.Contains(x.WorkOrderId)), x => x.WorkOrderId)).SelectMany(x => x.Value).ToDictionary(x => x.Id);
         var quotes = await By(db.Quotes.Include(x => x.Lines).Where(x => wid.Contains(x.WorkOrderId)), x => x.WorkOrderId);
         var snaps = await By(db.AcceptanceSnapshots.Where(x => wid.Contains(x.WorkOrderId)), x => x.WorkOrderId);
         var confs = (await By(db.AcceptanceConfirmations.Where(x => wid.Contains(x.WorkOrderId)), x => x.WorkOrderId)).SelectMany(x => x.Value).ToDictionary(x => x.SnapshotId);
@@ -79,7 +81,7 @@ public static class Views
                 attachments = Of(media, o.Id).OrderBy(x => x.CapturedAt).Select(x => new { x.Id, x.Kind, x.Mime, x.Size, x.Sha256, x.Caption, x.InReport, x.Status, x.RejectReason, x.CapturedAt }),
                 consents = Of(consents, o.Id).Select(x => new { x.Id, x.Purpose, x.SubjectName, x.Granted, x.NoticeVersion, x.RecordedAt, x.WithdrawnAt }),
                 visits = Of(visits, o.Id).OrderBy(x => x.StartedAt).Select(x => new { x.Id, x.StartedAt, x.EndedAt }),
-                runs = Of(runs, o.Id).OrderBy(x => x.CreatedAt).Select(RunView),
+                runs = Of(runs, o.Id).OrderBy(x => x.CreatedAt).Select(x => RunView(x, caps.GetValueOrDefault(x.CaptureId))),
                 quotes = Of(quotes, o.Id).Where(x => office || x.Status is QuoteStatus.Approved or QuoteStatus.Accepted or QuoteStatus.Rejected).OrderBy(x => x.VersionNo).Select(QuoteView),
                 snapshots = Of(snaps, o.Id).OrderBy(x => x.VersionNo).Select(x => new
                 {

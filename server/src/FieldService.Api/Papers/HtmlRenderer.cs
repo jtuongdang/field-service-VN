@@ -18,6 +18,7 @@ h1 { font-size: 16pt; text-align: center; margin: 7mm 0 1mm; } .code { text-alig
 h2 { font-size: 12pt; margin: 5mm 0 1.5mm; break-after: avoid; }
 p { margin: 0 0 2mm; white-space: pre-wrap; orphans: 3; widows: 3; }
 dl { display: grid; grid-template-columns: 46mm 1fr; margin: 0; gap: 1mm 3mm; } dt, dd { margin: 0; } dt::after { content: ':'; }
+.keep { break-after: avoid; break-inside: avoid; }
 table { width: 100%; border-collapse: collapse; table-layout: fixed; font-size: 11pt; }
 thead { display: table-header-group; } tr { break-inside: avoid; }
 th, td { border: 1px solid #000; padding: 1mm 1.5mm; vertical-align: top; text-align: left; } th { font-weight: bold; }
@@ -55,7 +56,7 @@ figure img { display: block; width: 100%; height: 75mm; object-fit: contain; bor
         switch (x)
         {
             case Heading h: b.Append("<h2>").Append(E(h.Text)).Append("</h2>"); break;
-            case Para t: b.Append(t.Strong ? "<p><b>" : "<p>").Append(E(t.Text)).Append(t.Strong ? "</b></p>" : "</p>"); break;
+            case Para t: b.Append(t.KeepNext ? "<p class=\"keep\">" : "<p>").Append(t.Strong ? "<b>" : "").Append(E(t.Text)).Append(t.Strong ? "</b></p>" : "</p>"); break;
             case Fields f:
                 b.Append("<dl>");
                 foreach (var (l, v) in f.Items) if (v != null) b.Append("<dt>").Append(E(l)).Append("</dt><dd>").Append(E(Vn.Show(v))).Append("</dd>");

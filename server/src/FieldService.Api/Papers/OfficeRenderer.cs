@@ -167,7 +167,7 @@ public static class DocxRenderer
         switch (b)
         {
             case Heading h: body.Append(P(h.Text, style: "Heading2")); break;
-            case Para t: body.Append(P(t.Text, t.Strong)); break;
+            case Para t: body.Append(P(t.Text, t.Strong, keep: t.KeepNext)); break;
             case Fields f:
                 var ft = NewTable(false, new[] { 2700, TextWidth - 2700 });
                 foreach (var (l, v) in f.Items) if (v != null) ft.Append(new TableRow(new TableRowProperties(new CantSplit()), Cell(2700, P(l + ":")), Cell(TextWidth - 2700, P(Vn.Show(v)))));

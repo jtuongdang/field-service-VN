@@ -1,0 +1,148 @@
+import 'fake-indexeddb/auto';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { FieldStore } from './sync';
+import { order } from './testdata';
+import type { Order } from './types';
+
+const who = { tenantId: 't1', userId: 'u1' };
+const json = (b: unknown, status = 200) => new Response(JSON.stringify(b), { status, headers: { 'content-type': 'application/json' } });
+
+/** Máy chủ giả: nhớ opId, tăng phiên bản, có thể làm rơi ACK. */
+class FakeServer {
+  order: Order = order(); seen = new Map<string, any>(); applied: string[] = []; online = true; dropAck = 0; rejectMedia = false; media = new Map<string, string>(); revoked = false; pushes: any[] = [];
+  fetch = async (url: string, init: RequestInit): Promise<Response> => {
+    if (!this.online) throw new TypeError('offline');
+    const path = url.replace('/api/v1', '');
+    if (path === '/me') return json({ csrf: 'x', user: { id: 'u1', name: 'KT', role: 'Technician' }, tenant: { id: 't1', name: 'T' }, features: {} });
+    if (path === '/devices') return json({});
+    if (path === '/sync/push') {
+      const { ops } = JSON.parse(init.body as string); this.pushes.push(ops);
+      const results = ops.map((op: any) => this.one(op));
+      if (this.dropAck > 0) { this.dropAck--; throw new TypeError('mất ACK'); }
+      return json({ results });
+    }
+    if (path === '/media/init') {
+      const p = JSON.parse(init.body as string);
+      if (this.rejectMedia) return json({ code: 'too_large', title: 'Tệp quá lớn' }, 413);
+      if (!this.media.has(p.id)) this.media.set(p.id, 'Pending');
+      return json({ status: this.media.get(p.id), rejectReason: null });
+    }
+    if (path.endsWith('/content')) return new Response(null, { status: 204 });
+    if (path.endsWith('/complete')) { this.media.set(path.split('/')[2]!, 'Ready'); return json({ status: 'Ready', rejectReason: null }); }
+    if (path.startsWith('/bootstrap')) return json({ cursor: 'c1', catalog: { materials: [] }, workOrders: this.revoked ? [] : [this.order] });
+    if (path.startsWith('/sync/pull')) return json({ cursor: 'c2', hasMore: false, catalog: null, workOrders: this.revoked ? [] : [this.order], tombstones: this.revoked ? [this.order.id] : [] });
+    throw new Error(path);
+  };
+  one(op: any) {
+    const base = { opId: op.opId, code: null as string | null, message: null as string | null, detail: null as unknown, original: null as string | null };
+    const old = this.seen.get(op.opId);
+    if (old) return { ...old, status: 'duplicate', original: old.status };
+    if (op.dependsOn.some((d: string) => this.seen.get(d)?.status !== 'applied')) return { ...base, status: this.seen.has(op.dependsOn[0]) ? 'conflict' : 'retryable', code: 'dependency_failed' };
+    const done = (r: any) => { this.seen.set(op.opId, r); return r; };
+    if (this.revoked) return done({ ...base, status: 'forbidden', code: 'forbidden', message: 'Không còn được giao' });
+    if (op.type.startsWith('wo.')) {
+      if (op.baseVersion !== this.order.version) return done({ ...base, status: 'conflict', code: 'version_conflict', message: 'Khác phiên bản', detail: { serverVersion: this.order.version } });
+      this.order = { ...this.order, version: this.order.version + 1, status: op.type === 'wo.start' ? 'InProgress' : this.order.status };
+    }
+    if (op.type === 'note.add') this.order = { ...this.order, notes: [...this.order.notes, { id: op.payload.id, kind: 'note', text: op.payload.text, source: 'manual', localRecordedAt: op.capturedAt, receivedAt: op.capturedAt }] };
+    this.applied.push(op.type);
+    return done({ ...base, status: 'applied' });
+  }
+}
+
+let server: FakeServer; let store: FieldStore;
+const id = order().id;
+const start = () => store.enqueue(id, 'wo.start', { workOrderId: id, visitId: crypto.randomUUID() });
+const note = (text = 'rung nhẹ') => store.enqueue(id, 'note.add', { id: crypto.randomUUID(), workOrderId: id, kind: 'symptom', text });
+const settle = async () => { for (let i = 0; i < 4; i++) await store.sync(); };
+const box = async () => (await store.db.outbox.orderBy('seq').toArray());
+
+beforeEach(async () => {
+  server = new FakeServer();
+  vi.stubGlobal('localStorage', { getItem: () => null, setItem: () => undefined, removeItem: () => undefined });
+  vi.stubGlobal('navigator', { userAgent: 'test' });
+  vi.stubGlobal('fetch', (u: string, i: RequestInit) => server.fetch(u, i));
+  store = new FieldStore(who);
+  await store.sync();
+});
+afterEach(async () => { await store.destroy(); vi.unstubAllGlobals(); });
+
+describe('hàng đợi ngoại tuyến', () => {
+  it('giữ dữ liệu qua lần mở lại rồi gửi đúng một lần khi có mạng', async () => {
+    server.online = false;
+    await start(); await note();
+    const file = await store.addFile(id, new Uint8Array([1, 2, 3]).buffer, { kind: 'photo', mime: 'image/jpeg', caption: null, inReport: true, consentId: null });
+    await store.sync();
+    expect(store.state.phase).toBe('offline');
+    store.db.close();
+    store = new FieldStore(who); // mở lại ứng dụng
+    const v = (await store.view(id))!;
+    expect([v.status, v.version, v.notes[0]!.text, v.attachments[0]!.status]).toEqual(['InProgress', 3, 'rung nhẹ', 'Local']);
+    expect(new Uint8Array((await store.db.files.get(file))!.data)).toEqual(new Uint8Array([1, 2, 3]));
+    server.online = true;
+    await settle();
+    expect(server.applied).toEqual(['wo.start', 'note.add']);
+    expect(await box()).toEqual([]);
+    expect(await store.db.files.count()).toBe(0);
+    expect((await store.view(id))!.notes).toHaveLength(1);
+  });
+
+  it('mất ACK rồi gửi lại cùng mã không tạo bản ghi thứ hai', async () => {
+    server.dropAck = 1;
+    server.online = false; await start(); await note(); server.online = true;
+    await store.sync();
+    await settle();
+    expect(server.pushes.length).toBeGreaterThan(1);
+    expect(server.pushes[0].map((o: any) => o.opId)).toEqual(server.pushes[1].map((o: any) => o.opId));
+    expect(server.applied).toEqual(['wo.start', 'note.add']);
+    expect(await box()).toEqual([]);
+  });
+
+  it('xung đột phiên bản dừng cả chuỗi, chọn gửi lại thì dựa trên bản máy chủ', async () => {
+    server.online = false; const s = await start(); await note(); server.online = true;
+    server.order = { ...server.order, version: 5, title: 'Điều phối đã đổi giờ' };
+    await settle();
+    let items = await box();
+    expect(items.map((i) => i.status)).toEqual(['attention', 'pending']);
+    expect(server.applied).toEqual([]);
+    const v = (await store.view(id))!;
+    expect([v.status, v.title]).toEqual(['Assigned', 'Điều phối đã đổi giờ']); // không ghi đè ngầm
+    await store.resend(s); await settle();
+    expect(server.applied).toEqual(['wo.start', 'note.add']);
+    expect(server.pushes.at(-1)[0].baseVersion ?? server.pushes.at(-2)[0].baseVersion).toBe(5);
+    items = await box(); expect(items).toEqual([]);
+  });
+
+  it('bỏ thay đổi của mình thì dùng bản máy chủ', async () => {
+    server.online = false; const s = await start(); server.online = true;
+    server.order = { ...server.order, version: 5 };
+    await settle(); await store.discard(s);
+    expect(await box()).toEqual([]); expect((await store.view(id))!.status).toBe('Assigned');
+  });
+
+  it('thu hồi phân công giữ dữ liệu chưa gửi, và xóa phiếu khi không còn gì chờ', async () => {
+    server.online = false; const s = await start(); server.online = true; server.revoked = true;
+    await settle();
+    const kept = await store.db.orders.get(id);
+    expect(kept?.revoked).toBe(1); expect((await box())[0]!.error!.status).toBe('forbidden');
+    await store.discard(s);
+    expect(await store.db.orders.get(id)).toBeUndefined();
+  });
+
+  it('tệp bị từ chối vẫn còn trên máy và không chặn ghi chú', async () => {
+    server.rejectMedia = true;
+    server.online = false; await start();
+    const f = await store.addFile(id, new ArrayBuffer(8), { kind: 'photo', mime: 'image/jpeg', caption: null, inReport: true, consentId: null }); await note(); server.online = true;
+    await settle();
+    expect(server.applied).toEqual(['wo.start', 'note.add']);
+    expect((await box()).map((i) => [i.kind, i.status])).toEqual([['media', 'attention']]);
+    expect(await store.db.files.get(f)).toBeDefined();
+  });
+
+  it('hoàn thành phụ thuộc mọi mục trước đó', async () => {
+    server.online = false; await start(); await note();
+    await store.enqueue(id, 'wo.complete', { workOrderId: id, summary: 'Xong' });
+    const items = await box();
+    expect(items[2]!.after).toEqual([items[0]!.id, items[1]!.id]); expect(items[2]!.baseVersion).toBe(3);
+  });
+});

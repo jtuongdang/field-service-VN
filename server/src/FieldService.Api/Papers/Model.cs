@@ -5,7 +5,7 @@ namespace FieldService.Api.Papers;
 public enum Col { Text, Number, Money, Percent, Date }
 public abstract record Block;
 public sealed record Heading(string Text) : Block;
-public sealed record Para(string Text, bool Strong = false) : Block;
+public sealed record Para(string Text, bool Strong = false, bool KeepNext = false) : Block;
 public sealed record Fields(IReadOnlyList<(string Label, object? Value)> Items) : Block;
 public sealed record Grid(string Name, IReadOnlyList<(string Title, Col Kind, int Width)> Columns, IReadOnlyList<object?[]> Rows, IReadOnlyList<(string Label, object? Value)>? Totals = null) : Block;
 public sealed record Signatures(IReadOnlyList<(string Role, string? Name, string? Path, string? Note)> People) : Block;

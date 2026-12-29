@@ -3,7 +3,8 @@
 # scripts/check          tất cả
 # scripts/check server   chỉ backend     scripts/check web   chỉ frontend     scripts/check e2e   chỉ E2E
 . "$(dirname "$0")/lib.sh"
-what="${1:-all}"
+what="${1:-all}"; [ $# -gt 0 ] && shift
+extra=("$@") # ví dụ: scripts/check e2e -g "T03"
 umask 077
 run="$(new_run check)"
 finish() { local code=$?; stop_run "$run" >/dev/null || code=1; rm -rf "${run:?}/pgdata" "${run:?}/app" "${run:?}/files"; exit "$code"; }
@@ -35,6 +36,6 @@ if [ "$what" = all ] || [ "$what" = e2e ]; then
   (cd "$run/app" && ASPNETCORE_URLS="http://127.0.0.1:$api" exec dotnet FieldService.Api.dll >"$run/api.log" 2>&1 </dev/null) & pid=$!
   sleep 0.3; record "$run" api "$pid" "$api" "$run/app"
   for i in $(seq 1 100); do curl -fsS -o /dev/null "http://127.0.0.1:$api/healthz" 2>/dev/null && break; sleep 0.2; done
-  cd "$ROOT/web" && FSVN_E2E_URL="http://localhost:$api" FSVN_E2E_PSQL="$(pg_bin)/psql" FSVN_E2E_PGPORT="$port" FSVN_E2E_OUT="$run/e2e" npx playwright test
+  cd "$ROOT/web" && FSVN_E2E_URL="http://localhost:$api" FSVN_E2E_PSQL="$(pg_bin)/psql" FSVN_E2E_PGPORT="$port" FSVN_E2E_OUT="$run/e2e" npx playwright test ${extra[@]+"${extra[@]}"}
   say "ĐẠT  e2e"
 fi
