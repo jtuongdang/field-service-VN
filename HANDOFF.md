@@ -27,7 +27,7 @@ scripts/dev-down
 
 ## Kết quả nghiệm thu
 
-@@RESULT@@
+Lần chạy cuối `scripts/check`: 67 test backend trên PostgreSQL 18.7, 15 test frontend, 8 ca đầu cuối trên Chrome, tất cả đạt, không bỏ qua ca nào. Một bản clone mới từ GitHub cũng chạy đủ và đạt trong 47 giây.
 
 | Mã | Kết quả | Bằng chứng và giới hạn |
 |---|---|---|
@@ -62,7 +62,7 @@ Tốc độ đo trên máy này, Chrome 159, cỡ màn hình điện thoại: m�
 
 - Thử trên iPhone và Android thật, HTTPS cho điện thoại, micro thật, ngắt mạng lâu, hệ điều hành thu hồi bộ nhớ.
 - Chuyển giọng nói và đọc tem thật. Cổng hóa đơn và chữ ký số thật; bảng `outbox_messages` để sẵn, chưa có tiến trình đọc. Khi có cổng thật phải gửi ngoài giao dịch.
-- Màn hình quản trị người dùng, mẫu checklist, bảng giá, chứng chỉ (hiện qua seed); quên mật khẩu, MFA; giao diện rút đồng ý (đã có API).
+- Màn hình quản trị người dùng, mẫu checklist, bảng giá, chứng chỉ (hiện qua seed); quên mật khẩu, MFA.
 - Dọn `change_feed`, `sync_operations` theo thời gian; mã hóa bản sao lưu; quy trình yêu cầu của chủ thể dữ liệu và báo sự cố 72 giờ.
 - Kéo thả lịch, tồn kho, bảo trì định kỳ, mẫu xây dựng và PCCC (khóa tới khi có người có chuyên môn duyệt).
 
@@ -77,4 +77,8 @@ Tốc độ đo trên máy này, Chrome 159, cỡ màn hình điện thoại: m�
 
 macOS 15 (Darwin 24.6, arm64), .NET SDK 10.0.404, Node 24.7.0, PostgreSQL 18.7, Chrome 159. Không khởi động Docker. Ollama trên máy là của người dùng, chỉ gọi để thử và không dừng.
 
-@@STOP@@
+## Trạng thái khi bàn giao
+
+- API và PostgreSQL của phiên đã dừng theo PID trong manifest. Hai tiến trình biên dịch nền của .NET còn sót đã dừng riêng, script đã sửa để không để lại nữa. Kiểm lại: không còn tiến trình, cổng hay thư mục tạm của dự án.
+- Còn nghe trên máy là ứng dụng của người dùng (Claude, Ollama, macOS), không đụng tới.
+- Đã dọn bản build, `node_modules`, log và kết quả test: 433 MB còn khoảng 150 MB, phần lớn là PostgreSQL (78 MB) và dữ liệu demo (66 MB). `scripts/dev-up` tự cài lại phần thiếu.

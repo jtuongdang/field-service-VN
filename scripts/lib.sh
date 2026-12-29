@@ -6,6 +6,8 @@ RUNS="$ROOT/.runtime/runs"
 PG_VERSION="18.7.0"
 PG_SHA_darwin_arm64="86456c0ed99d2466524eaa074db6580cf7d748b91042e252c83eaca9a9d216e7"
 export DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_NOLOGO=1
+# Không để lại tiến trình biên dịch nền sau khi script kết thúc.
+export MSBUILDDISABLENODEREUSE=1 UseSharedCompilation=false
 
 say() { printf '%s\n' "$*"; }
 die() { printf 'Lỗi: %s\n' "$*" >&2; exit 1; }

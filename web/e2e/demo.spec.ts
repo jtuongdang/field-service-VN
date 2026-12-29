@@ -137,4 +137,11 @@ test('kịch bản demo: tạo phiếu, làm ngoại tuyến, báo giá, ký, ch
   await expect(o.locator('.slot', { hasText: 'HVAC-F01' }).first()).toBeVisible();
   await o.screenshot({ path: `${out}/07-lich-dieu-phoi.png` });
   expect((await api(t, 'GET', `/work-orders/${id}`)).body.payments).toEqual([]);
+
+  // Rút đồng ý ghi âm: tệp vào lịch xóa ngay, biên bản đã ký không đổi
+  t.once('dialog', (d) => void d.accept());
+  await t.getByRole('button', { name: 'Rút đồng ý' }).click();
+  await expect(t.getByText('bản ghi sẽ bị xóa')).toBeVisible();
+  await expect.poll(() => sql(`select count(*) from attachments where work_order_id='${id}' and kind='audio' and purge_after <= now()`), { timeout: 15_000 }).toBe('1');
+  expect(sql(`select status from acceptance_snapshots where work_order_id='${id}'`)).toBe('Confirmed');
 });

@@ -112,6 +112,14 @@ export function OrderPage({ id, back }: { id: string; back: () => void }) {
       {snap && <section className="panel"><h2>Xác nhận của khách</h2><Tag v={SNAP[snap.status]} />{snap.confirmation && <p>{snap.confirmation.signerName}, {snap.confirmation.signerRole}, {stamp(snap.confirmation.signedAt)}{snap.confirmation.reason ? `. ${snap.confirmation.reason}` : ''}</p>}
         {(snap.status === 'Confirmed' || snap.status === 'Rejected') && <button className="btn" onClick={() => setOpen({ paper: 'acceptance', id: snap.id, title: 'Biên bản xác nhận dịch vụ' })}>Xem biên bản</button>}</section>}
 
+      {o.consents.some((c) => c.granted) && (
+        <section className="panel"><h2>Đồng ý ghi âm</h2>
+          <ul className="stack">{o.consents.filter((c) => c.granted).map((c) => (
+            <li key={c.id} className="row between"><span>{c.subjectName}<br /><span className="small soft num">{c.withdrawnAt ? `Đã rút ${stamp(c.withdrawnAt)}, bản ghi sẽ bị xóa` : `Đồng ý ${stamp(c.recordedAt)}`}</span></span>
+              {!c.withdrawnAt && <button className="btn" onClick={() => { if (confirm('Rút đồng ý và xóa bản ghi âm trên máy chủ? Ghi chú đã duyệt vẫn được giữ.')) void send('consent.withdraw', { consentId: c.id }, 'Đã ghi rút đồng ý trên máy'); }}>Rút đồng ý</button>}</li>))}</ul>
+        </section>
+      )}
+
       {working && (
         <section className="stack">
           <button className="btn primary wide" style={{ minHeight: 56 }} disabled={o.safetyStop} onClick={() => setOpen('complete')}>Hoàn thành việc</button>
