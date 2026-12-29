@@ -10,6 +10,12 @@ export DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_NOLOGO=1
 say() { printf '%s\n' "$*"; }
 die() { printf 'Lỗi: %s\n' "$*" >&2; exit 1; }
 
+# Bỏ phần dự án không dùng (JIT LLVM, PL/Python, header), giảm khoảng 180 MB. Máy chủ chạy với jit=off.
+trim_pg() {
+  local d="${1:?}" x
+  for x in include share/doc lib/libLLVM.dylib lib/llvmjit.dylib lib/llvmjit_types.bc lib/bitcode lib/python3.13 lib/Python; do rm -rf "${d:?}/$x"; done
+}
+
 # Tìm PostgreSQL: biến FSVN_PG_BIN, rồi bản tải riêng cho dự án, rồi bản cài sẵn trên máy.
 pg_bin() {
   if [ -n "${FSVN_PG_BIN:-}" ]; then echo "$FSVN_PG_BIN"; return; fi
@@ -27,7 +33,8 @@ pg_bin() {
   mkdir -p "$LOCAL/tools"
   tar xzf "$tmp/pg.tgz" -C "$LOCAL/tools"
   mv "$LOCAL/tools/$name" "$LOCAL/tools/postgresql-$PG_VERSION"
-  rm -rf "${LOCAL:?}/tools/postgresql-$PG_VERSION/include" "${LOCAL:?}/tools/postgresql-$PG_VERSION/share/doc" "${tmp:?}"
+trim_pg "$LOCAL/tools/postgresql-$PG_VERSION"
+  rm -rf "${tmp:?}"
   echo "$own"
 }
 
@@ -68,7 +75,7 @@ start_pg() {
     "$bin/initdb" -D "$data" -U fsvn --pwfile="$pw" --auth=scram-sha-256 -E UTF8 --locale=C --locale-provider=icu --icu-locale=vi-VN >"$run/initdb.log" 2>&1 || { cat "$run/initdb.log" >&2; die "initdb thất bại"; }
   fi
   # shellcheck disable=SC2086
-  "$bin/pg_ctl" -D "$data" -l "$run/postgres.log" -w -t 30 -o "-p $port -c listen_addresses=127.0.0.1 -c unix_socket_directories='' $extra" start >/dev/null || { tail -5 "$run/postgres.log" >&2; die "PostgreSQL không khởi động"; }
+  "$bin/pg_ctl" -D "$data" -l "$run/postgres.log" -w -t 30 -o "-p $port -c listen_addresses=127.0.0.1 -c jit=off -c unix_socket_directories='' $extra" start >/dev/null || { tail -5 "$run/postgres.log" >&2; die "PostgreSQL không khởi động"; }
   record "$run" postgres "$(head -1 "$data/postmaster.pid")" "$port" "$data"
 }
 

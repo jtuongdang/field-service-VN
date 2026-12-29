@@ -147,7 +147,7 @@ public static class Can
 
 /// <summary>
 /// Một giao dịch ghi của một tenant. Khóa dòng tenant ngay từ đầu nên số thứ tự change feed được cấp đúng theo thứ tự commit.
-/// Cập nhật thực thể, nhật ký, change feed và outbox cùng commit hoặc cùng hủy.
+/// Cập nhật thực thể, nhật ký và change feed cùng commit hoặc cùng hủy.
 /// </summary>
 public sealed class Unit
 {
@@ -190,9 +190,6 @@ public sealed class Unit
             EntityId = id, WorkOrderId = wo, DetailJson = detail == null ? null : JsonSerializer.Serialize(detail, Json.Web),
             LocalRecordedAt = localAt?.ToUniversalTime(), ServerReceivedAt = Now, Seq = ++Tenant.FeedSeq,
         });
-
-    public void Enqueue(string topic, object payload)
-        => Db.OutboxMessages.Add(new OutboxMessage { TenantId = Actor.TenantId, Id = Guid.NewGuid(), Topic = topic, Payload = JsonSerializer.Serialize(payload, Json.Web), CreatedAt = Now });
 
     private void Feed(string kind, string type, Guid id, Guid? audience)
         => Db.ChangeFeed.Add(new ChangeFeedEntry { TenantId = Actor.TenantId, Seq = ++Tenant.FeedSeq, Kind = kind, EntityType = type, EntityId = id, AudienceUserId = audience, At = Now });

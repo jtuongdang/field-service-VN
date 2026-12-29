@@ -12,4 +12,8 @@ Mốc nghiên cứu 30/12/2026 theo giờ Việt Nam. Bản Word tóm tắt quy�
 
 **Phạm vi bản sáng** gồm giao phiếu HVAC, ghi nhận ngoại tuyến, dự thảo từ đầu vào giọng nói và ảnh, báo giá, xác nhận nghiệm thu, bản in A4 và chuyển yêu cầu hóa đơn cho kế toán. Mẫu nhập liệu thủ công là đường chạy bắt buộc. Kiểm thử có fixture để chạy lặp lại. Model thật chỉ được chấm đạt khi chạy bằng đầu vào thật đã được phép dùng.
 
-**Trạng thái hiện tại** là hồ sơ bàn giao. Phần mềm sẽ được triển khai theo các mốc trong CLAUDE.md.
+**Trạng thái hiện tại** là bản thử nội bộ chạy được trên máy phát triển. Cách mở, kết quả kiểm thử và phần chưa làm nằm trong [HANDOFF.md](HANDOFF.md). Nguồn pháp lý và kỹ thuật đã kiểm nằm trong [RESEARCH.md](RESEARCH.md). Ảnh màn hình và biên bản mẫu ở [docs/minh-chung](docs/minh-chung).
+
+```bash
+scripts/dev-up
+```

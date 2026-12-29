@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# Dọn sản phẩm tạo lại được. Mặc định chỉ liệt kê; thêm --apply để xóa. Trong .local chỉ dọn bản publish; dữ liệu, khóa và media được giữ. --apply --deps xóa thêm node_modules.
+. "$(dirname "$0")/lib.sh"
+apply=0; [ "${1:-}" = "--apply" ] && apply=1
+targets=(); add() { [ -e "$1" ] && targets+=("$1"); return 0; }
+add "$ROOT/web/dist"; add "$ROOT/web/test-results"; add "$ROOT/web/playwright-report"; add "$ROOT/web/node_modules/.vite"
+for p in server/src/FieldService.Api server/tests/FieldService.Tests; do add "$ROOT/$p/bin"; add "$ROOT/$p/obj"; done
+add "$LOCAL/app"
+if [ "${2:-}" = "--deps" ]; then add "$ROOT/web/node_modules"; fi
+if [ -d "$RUNS" ]; then for r in "$RUNS"/*; do
+  [ -d "$r" ] || continue
+  live=0
+  if [ -f "$r/manifest" ]; then while IFS='|' read -r _ pid at _; do if [ -n "$at" ] && [ "$(started_at "$pid")" = "$at" ]; then live=1; fi; done < "$r/manifest"; fi
+  if [ "$live" = 1 ]; then say "giữ  ${r#"$ROOT"/} (còn tiến trình)"; else add "$r"; fi
+done; fi
+for t in ${targets[@]+"${targets[@]}"}; do
+  # Chỉ xóa đường dẫn thật nằm trong dự án và không phải liên kết tượng trưng.
+  [ -L "$t" ] && { say "bỏ qua liên kết ${t#"$ROOT"/}"; continue; }
+  real="$(cd "$t" && pwd -P)"
+  case "$real" in "$ROOT"/web/*|"$ROOT"/server/*|"$RUNS"/*|"$LOCAL"/app) ;; *) die "Từ chối xóa ngoài dự án: $real";; esac
+  say "$([ "$apply" = 1 ] && echo xóa || echo 'sẽ xóa')  ${real#"$ROOT"/} ($(du -sh "$real" | cut -f1 | tr -d ' '))"
+  if [ "$apply" = 1 ]; then rm -rf "${real:?}"; fi
+done

@@ -5,7 +5,7 @@ const password = process.env.FSVN_DEMO_PASSWORD!;
 export const MOBILE = { viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true };
 
 export function sql(q: string): string {
-  return execFileSync(process.env.FSVN_E2E_PSQL!, ['-h', '127.0.0.1', '-p', process.env.FSVN_E2E_PGPORT!, '-U', 'fsvn', '-d', 'fsvn_e2e', '-Atc', q], { encoding: 'utf8' }).trim();
+  return execFileSync(process.env.FSVN_E2E_PSQL!, ['-h', '127.0.0.1', '-p', process.env.FSVN_E2E_PGPORT!, '-U', 'fsvn', '-d', process.env.FSVN_E2E_DB ?? 'fsvn_e2e', '-Atc', q], { encoding: 'utf8' }).trim();
 }
 
 export async function login(browser: Browser, user: string, mobile = false): Promise<{ ctx: BrowserContext; page: Page }> {

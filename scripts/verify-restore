@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+# Diễn tập khôi phục từ dữ liệu dev: sao lưu DB và media, dựng lại trên cụm PostgreSQL khác, rồi đối chiếu.
+# Không ghi vào dữ liệu nguồn. Cần bản dev đang chạy (scripts/dev-up).
+. "$(dirname "$0")/lib.sh"
+src=""; [ -f "$ROOT/.runtime/current-dev" ] && src="$(cat "$ROOT/.runtime/current-dev")"
+[ -n "$src" ] && [ -f "$src/manifest" ] || die "Chạy scripts/dev-up trước."
+sport="$(awk -F'|' '$1=="postgres"{print $4}' "$src/manifest")"
+umask 077
+run="$(new_run restore)"
+trap 'code=$?; stop_run "$run" >/dev/null || code=1; rm -rf "${run:?}/pgdata" "${run:?}/backup" "${run:?}/media"; exit $code' EXIT
+bin="$(pg_bin)"; mkdir -p "$run/backup" "$run/media"
+export PGPASSWORD="$(cat "$LOCAL/db-password")"
+t0=$(date +%s)
+"$bin/pg_dump" -h 127.0.0.1 -p "$sport" -U fsvn -Fc -f "$run/backup/db.dump" fsvn_dev
+if [ -d "$LOCAL/media" ]; then tar cf "$run/backup/media.tar" -C "$LOCAL" media; else mkdir -p "$run/empty/media"; tar cf "$run/backup/media.tar" -C "$run/empty" media; fi
+t1=$(date +%s)
+port="$(free_port 55600)"
+start_pg "$run" "$run/pgdata" "$port" "$LOCAL/db-password"
+"$bin/createdb" -h 127.0.0.1 -p "$port" -U fsvn fsvn_restore
+"$bin/pg_restore" -h 127.0.0.1 -p "$port" -U fsvn -d fsvn_restore --exit-on-error "$run/backup/db.dump"
+tar xf "$run/backup/media.tar" -C "$run/media" --strip-components 1
+t2=$(date +%s)
+# Băm nội dung từng bảng, không chỉ đếm dòng.
+sums() { local p="$1" d="$2" t; for t in $("$bin/psql" -h 127.0.0.1 -p "$p" -U fsvn -d "$d" -Atc "select tablename from pg_tables where schemaname='public' order by 1"); do "$bin/psql" -h 127.0.0.1 -p "$p" -U fsvn -d "$d" -Atc "select '$t', count(*), md5(coalesce(string_agg(md5(x::text), '' order by md5(x::text)), '')) from \"$t\" x"; done; }
+sums "$sport" fsvn_dev > "$run/nguon.txt"; sums "$port" fsvn_restore > "$run/khoi-phuc.txt"
+diff "$run/nguon.txt" "$run/khoi-phuc.txt" || die "Dữ liệu khôi phục khác nguồn. Nếu có người đang dùng bản dev, chạy lại khi không ai ghi."
+n=0
+while IFS='|' read -r tenant id sha; do
+  f="$run/media/${tenant//-/}/${id//-/}"
+  [ -f "$f" ] && [ "$(shasum -a 256 "$f" | cut -d' ' -f1)" = "$sha" ] || die "Tệp $id thiếu hoặc sai mã băm."
+  n=$((n + 1))
+done < <("$bin/psql" -h 127.0.0.1 -p "$port" -U fsvn -d fsvn_restore -Atc "select tenant_id, id, sha256 from attachments where status='Ready'")
+bad="$("$bin/psql" -h 127.0.0.1 -p "$port" -U fsvn -d fsvn_restore -Atc "select count(*) from acceptance_snapshots where encode(sha256(convert_to(payload,'UTF8')),'hex') <> sha256")"
+[ "$bad" = 0 ] || die "$bad bản chốt không khớp mã băm."
+say "ĐẠT  khôi phục: $(wc -l < "$run/nguon.txt" | tr -d ' ') bảng khớp nội dung, $n tệp khớp mã băm"
+say "     $(awk -F'|' '$1~/^(work_orders|acceptance_confirmations|attachments)$/{printf "%s=%s ",$1,$2}' "$run/nguon.txt")"
+say "     sao lưu $((t1 - t0)) giây, khôi phục $((t2 - t1)) giây"

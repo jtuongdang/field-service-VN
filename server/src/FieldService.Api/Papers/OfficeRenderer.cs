@@ -65,6 +65,26 @@ public static class SignaturePng
     }
 }
 
+/// <summary>
+/// Open XML SDK ghi quan hệ gốc bằng đường dẫn tuyệt đối. Cách này hợp chuẩn OPC nhưng bộ đọc văn bản của macOS không mở được, nên đổi sang tương đối.
+/// </summary>
+public static class Package
+{
+    public static byte[] Normalize(MemoryStream package)
+    {
+        using (var zip = new ZipArchive(package, ZipArchiveMode.Update, true))
+        {
+            var entry = zip.GetEntry("_rels/.rels")!;
+            string xml;
+            using (var r = new StreamReader(entry.Open())) xml = r.ReadToEnd();
+            entry.Delete();
+            using var w = new StreamWriter(zip.CreateEntry("_rels/.rels").Open(), new UTF8Encoding(false));
+            w.Write(xml.Replace("Target=\"/", "Target=\"", StringComparison.Ordinal));
+        }
+        return package.ToArray();
+    }
+}
+
 public static class DocxRenderer
 {
     private const int TextWidth = 9638; // 170 mm tính bằng twip
@@ -102,7 +122,7 @@ public static class DocxRenderer
                 new PageSize { Width = 11906, Height = 16838 },
                 new PageMargin { Top = 1134, Right = 1134, Bottom = 1134, Left = 1134, Header = 567, Footer = 567, Gutter = 0 }));
         }
-        return ms.ToArray();
+        return Package.Normalize(ms);
     }
 
     private static SimpleField Field(string code) => new(new Run(Props(false, 18), new Text("1"))) { Instruction = code };
@@ -264,7 +284,7 @@ public static class XlsxRenderer
             }
             wb.Workbook = new S.Workbook(sheets);
         }
-        return ms.ToArray();
+        return Package.Normalize(ms);
     }
 
     private static uint Style(object? v, Col k) => v switch
@@ -328,6 +348,7 @@ public static class XlsxRenderer
             new S.Fills(new S.Fill(new S.PatternFill { PatternType = S.PatternValues.None }), new S.Fill(new S.PatternFill { PatternType = S.PatternValues.Gray125 })),
             new S.Borders(new S.Border(new S.LeftBorder(), new S.RightBorder(), new S.TopBorder(), new S.BottomBorder(), new S.DiagonalBorder())),
             new S.CellStyleFormats(new S.CellFormat { NumberFormatId = 0, FontId = 0, FillId = 0, BorderId = 0 }),
-            new S.CellFormats(F(0), F(0, 1, true, true), F(3), F(167), F(166), F(164), F(165), F(49, 0, true, true)));
+            new S.CellFormats(F(0), F(0, 1, true, true), F(3), F(167), F(166), F(164), F(165), F(49, 0, true, true)),
+            new S.CellStyles(new S.CellStyle { Name = "Normal", FormatId = 0, BuiltinId = 0 }));
     }
 }

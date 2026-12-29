@@ -409,6 +409,7 @@ public class ChangeFeedEntry : ITenantOwned
     public DateTimeOffset At { get; set; }
 }
 
+/// <summary>Dành sẵn cho cổng hóa đơn và ký số thật. Bản này chưa ghi và chưa có tiến trình đọc.</summary>
 public class OutboxMessage : TenantEntity
 {
     public string Topic { get; set; } = "";
