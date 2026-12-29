@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+# Chạy toàn bộ kiểm tra. Backend và frontend chạy song song; E2E chạy sau khi có bản build.
+# scripts/check          tất cả
+# scripts/check server   chỉ backend     scripts/check web   chỉ frontend     scripts/check e2e   chỉ E2E
+. "$(dirname "$0")/lib.sh"
+what="${1:-all}"
+umask 077
+run="$(new_run check)"
+finish() { local code=$?; stop_run "$run" >/dev/null || code=1; rm -rf "${run:?}/pgdata" "${run:?}/app" "${run:?}/files"; exit "$code"; }
+trap finish EXIT
+random_secret > "$run/pw"
+port="$(free_port 55500)"
+[ "$what" = web ] || start_pg "$run" "$run/pgdata" "$port" "$run/pw" "-c fsync=off -c synchronous_commit=off -c full_page_writes=off -c max_connections=300"
+
+server() {
+  FSVN_TEST_PG="Host=127.0.0.1;Port=$port;Database=postgres;Username=fsvn;Password=$(cat "$run/pw")" \
+    dotnet test "$ROOT/server/tests/FieldService.Tests" --nologo --logger "console;verbosity=normal"
+}
+web() { cd "$ROOT/web" && npm run -s typecheck && npm run -s test; }
+pids=""; names=""
+start() { "$1" >"$run/$1.log" 2>&1 & pids="$pids $!"; names="$names $1"; }
+case "$what" in server) start server;; web) start web;; all) start server; start web;; e2e) ;; *) die "Không hiểu phần $what";; esac
+failed=0; set -- $names
+for p in $pids; do if wait "$p"; then say "ĐẠT  $1: $(grep -aE 'Passed!|Passed: |Tests +[0-9]|passed' "$run/$1.log" | tail -1 | sed 's/^ *//')"; else say "HỎNG $1"; tail -60 "$run/$1.log"; failed=1; fi; shift; done
+[ "$failed" = 0 ] || exit 1
+if [ "$what" = all ] || [ "$what" = e2e ]; then
+  (cd "$ROOT/web" && npm run -s build) >"$run/build.log" 2>&1 & w=$!
+  dotnet publish "$ROOT/server/src/FieldService.Api" -c Release -o "$run/app" -v q >"$run/publish.log" 2>&1 || { cat "$run/publish.log"; exit 1; }
+  wait "$w" || { cat "$run/build.log"; exit 1; }
+  export PGPASSWORD="$(cat "$run/pw")"; "$(pg_bin)/createdb" -h 127.0.0.1 -p "$port" -U fsvn fsvn_e2e
+  export ConnectionStrings__Main="Host=127.0.0.1;Port=$port;Database=fsvn_e2e;Username=fsvn;Password=$PGPASSWORD" ASPNETCORE_ENVIRONMENT=Development Storage__Home="$run/files" Web__Root="$ROOT/web/dist" Ai__Speech=fixture Ai__Ocr=fixture RateLimit__login=1000
+  export FSVN_DEMO_PASSWORD="$(random_secret)"
+  (cd "$run/app" && dotnet FieldService.Api.dll seed >"$run/seed.log") || { cat "$run/seed.log"; exit 1; }
+  api="$(free_port 5287)"
+  (cd "$run/app" && ASPNETCORE_URLS="http://127.0.0.1:$api" exec dotnet FieldService.Api.dll >"$run/api.log" 2>&1 </dev/null) & pid=$!
+  sleep 0.3; record "$run" api "$pid" "$api" "$run/app"
+  for i in $(seq 1 100); do curl -fsS -o /dev/null "http://127.0.0.1:$api/healthz" 2>/dev/null && break; sleep 0.2; done
+  cd "$ROOT/web" && FSVN_E2E_URL="http://localhost:$api" FSVN_E2E_PSQL="$(pg_bin)/psql" FSVN_E2E_PGPORT="$port" FSVN_E2E_OUT="$run/e2e" npx playwright test
+  say "ĐẠT  e2e"
+fi

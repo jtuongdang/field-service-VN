@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+# Dừng tiến trình do scripts/dev-up mở, dựa trên manifest. Dữ liệu trong .local được giữ. --dry-run chỉ liệt kê.
+. "$(dirname "$0")/lib.sh"
+dry=0; [ "${1:-}" = "--dry-run" ] && dry=1
+found=0
+for m in "$RUNS"/*/manifest; do [ -f "$m" ] || continue; found=1; say "$(basename "$(dirname "$m")")"; stop_run "$(dirname "$m")" "$dry"; done
+[ "$found" = 1 ] || say "Không có phiên chạy nào."
+if [ "$dry" = 0 ]; then rm -f "$ROOT/.runtime/current-dev" "$ROOT/.runtime/current-port"; fi

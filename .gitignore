@@ -1,0 +1,39 @@
+# Configuration and credentials
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+secrets/
+credentials/
+
+# Local records, media and exports
+.local/
+.runtime/
+data/
+uploads/
+exports/
+backups/
+*.db
+*.db-*
+*.sqlite
+*.sqlite-*
+*.dump
+
+# Generated and test output
+node_modules/
+dist/
+bin/
+obj/
+TestResults/
+playwright-report/
+test-results/
+coverage/
+*.log
+.DS_Store
+
+# Lưu tạm của TypeScript và Vite
+*.tsbuildinfo
+.vite/

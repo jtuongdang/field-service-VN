@@ -1,0 +1,41 @@
+{
+  "note": "Dùng chung cho C# và TypeScript. Sinh độc lập bằng Python.",
+  "cases": [
+    {
+      "input": {
+        "b": "2",
+        "a": null,
+        "A": "x",
+        "list": [
+          "1",
+          {
+            "z": "",
+            "y": null
+          }
+        ]
+      },
+      "canonical": "{\"A\":\"x\",\"a\":null,\"b\":\"2\",\"list\":[\"1\",{\"y\":null,\"z\":\"\"}]}",
+      "sha256": "44e2764f337c9b6894a0123bb71ed535bffdc836217c4d6169b1ab945959b9bd"
+    },
+    {
+      "input": {
+        "summary": "Đã thay “đệm”\nkiểm tra 9,4 °C\t<ok> & 'xong' / \\ \"trích\"",
+        "e": "é Tòa nhà",
+        "emoji": "🔧 xong",
+        "ctrl": "\u0001 "
+      },
+      "canonical": "{\"ctrl\":\"\\u0001 \",\"e\":\"é Tòa nhà\",\"emoji\":\"🔧 xong\",\"summary\":\"Đã thay “đệm”\\nkiểm tra 9,4 °C\\t<ok> & 'xong' / \\\\ \\\"trích\\\"\"}",
+      "sha256": "8e265e01c1c0b5dd3a6cbafb765a0327e0c8ddd1ea6262de759e6a23a44de903"
+    },
+    {
+      "input": {
+        "đ": "1",
+        "z": "2",
+        "é": "3",
+        "_": "4"
+      },
+      "canonical": "{\"_\":\"4\",\"z\":\"2\",\"é\":\"3\",\"đ\":\"1\"}",
+      "sha256": "6198f83b81a4cf9695d60167df1d79385a52c29eb03885b3ada30e1b206e0c27"
+    }
+  ]
+}

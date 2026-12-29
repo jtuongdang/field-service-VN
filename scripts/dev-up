@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+# Khởi động PostgreSQL riêng của dự án và API (phục vụ luôn giao diện đã build) trên loopback.
+# Tùy chọn: --no-build bỏ qua build; --ai-fixture dùng dữ liệu mẫu cho giọng nói/tem; --ollama dùng model cục bộ.
+. "$(dirname "$0")/lib.sh"
+build=1; speech=none; draft=rules
+for a in "$@"; do case "$a" in --no-build) build=0;; --ai-fixture) speech=fixture;; --ollama) draft=ollama;; *) die "Không hiểu tùy chọn $a";; esac; done
+for m in "$RUNS"/*-dev/manifest; do
+  [ -f "$m" ] || continue
+  while IFS='|' read -r name pid at port _; do
+    if [ -n "$at" ] && [ "$(started_at "$pid")" = "$at" ]; then die "Bản dev đang chạy ($name, cổng $port). Chạy scripts/dev-down trước."; fi
+  done < "$m"
+done
+umask 077
+mkdir -p "$LOCAL"
+[ -s "$LOCAL/db-password" ] || random_secret > "$LOCAL/db-password"
+[ -s "$LOCAL/demo-password" ] || random_secret > "$LOCAL/demo-password"
+if [ "$build" = 1 ]; then
+  [ -d "$ROOT/web/node_modules" ] || (cd "$ROOT/web" && npm ci --no-audit --no-fund)
+  (cd "$ROOT/web" && npm run -s build) & w=$!
+  dotnet publish "$ROOT/server/src/FieldService.Api" -c Release -o "$LOCAL/app" -v q
+  wait "$w"
+fi
+run="$(new_run dev)"
+trap 'say "Khởi động lỗi, đang dừng phần đã mở"; stop_run "$run"' ERR
+pgport="$(free_port 55432)"
+start_pg "$run" "$LOCAL/pgdata" "$pgport" "$LOCAL/db-password"
+bin="$(pg_bin)"
+export PGPASSWORD="$(cat "$LOCAL/db-password")"
+"$bin/psql" -h 127.0.0.1 -p "$pgport" -U fsvn -d postgres -Atc "select 1 from pg_database where datname='fsvn_dev'" | grep -q 1 || "$bin/createdb" -h 127.0.0.1 -p "$pgport" -U fsvn fsvn_dev
+export ConnectionStrings__Main="Host=127.0.0.1;Port=$pgport;Database=fsvn_dev;Username=fsvn;Password=$PGPASSWORD"
+unset PGPASSWORD
+export ASPNETCORE_ENVIRONMENT=Development Storage__Home="$LOCAL" Web__Root="$ROOT/web/dist" Ai__Speech="$speech" Ai__Ocr="$speech" Ai__Draft="$draft"
+cd "$LOCAL/app"
+FSVN_DEMO_PASSWORD="$(cat "$LOCAL/demo-password")" dotnet FieldService.Api.dll seed
+port="$(free_port 5187)"
+ASPNETCORE_URLS="http://127.0.0.1:$port" nohup dotnet FieldService.Api.dll >"$run/api.log" 2>&1 </dev/null &
+api=$!
+record "$run" api "$api" "$port" "$LOCAL/app"
+for i in $(seq 1 150); do curl -fsS -o /dev/null "http://127.0.0.1:$port/healthz" 2>/dev/null && break; kill -0 "$api" 2>/dev/null || { tail -20 "$run/api.log"; false; }; sleep 0.2; done
+curl -fsS -o /dev/null "http://127.0.0.1:$port/healthz"
+trap - ERR
+echo "$run" > "$ROOT/.runtime/current-dev"
+echo "$port" > "$ROOT/.runtime/current-port"
+say "Sẵn sàng: http://localhost:$port"
+say "Tài khoản demo: dieu.phoi, ky.thuat1, ky.thuat2, giam.sat, ke.toan, chu.doi, b.dieu.phoi, b.ky.thuat"
+say "Mật khẩu demo nằm trong tệp .local/demo-password (chỉ có trên máy này)."

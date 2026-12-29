@@ -1,0 +1,9 @@
+<Solution>
+  <Folder Name="/server/" />
+  <Folder Name="/server/src/">
+    <Project Path="server/src/FieldService.Api/FieldService.Api.csproj" />
+  </Folder>
+  <Folder Name="/server/tests/">
+    <Project Path="server/tests/FieldService.Tests/FieldService.Tests.csproj" />
+  </Folder>
+</Solution>

@@ -1,0 +1,111 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "FieldService capture draft v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "symptom",
+    "assetSerial",
+    "errorCode",
+    "suggestedMaterials",
+    "needsReview"
+  ],
+  "properties": {
+    "schemaVersion": {
+      "const": 1
+    },
+    "symptom": {
+      "$ref": "#/$defs/observation"
+    },
+    "assetSerial": {
+      "$ref": "#/$defs/observation"
+    },
+    "errorCode": {
+      "$ref": "#/$defs/observation"
+    },
+    "suggestedMaterials": {
+      "type": "array",
+      "maxItems": 20,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "description",
+          "source"
+        ],
+        "properties": {
+          "description": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 240
+          },
+          "source": {
+            "$ref": "#/$defs/source"
+          }
+        }
+      }
+    },
+    "needsReview": {
+      "const": true
+    }
+  },
+  "$defs": {
+    "observation": {
+      "oneOf": [
+        {
+          "type": "null"
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "value",
+            "source"
+          ],
+          "properties": {
+            "value": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 800
+            },
+            "source": {
+              "$ref": "#/$defs/source"
+            }
+          }
+        }
+      ]
+    },
+    "source": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "evidenceId",
+        "excerpt"
+      ],
+      "properties": {
+        "kind": {
+          "enum": [
+            "transcript",
+            "imageOcr",
+            "manual"
+          ]
+        },
+        "evidenceId": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "excerpt": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1000
+        },
+        "offsetMs": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    }
+  }
+}

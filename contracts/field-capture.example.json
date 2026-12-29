@@ -1,0 +1,24 @@
+{
+  "schemaVersion": 1,
+  "symptom": {
+    "value": "Máy kho A rung nhẹ",
+    "source": {
+      "kind": "transcript",
+      "evidenceId": "e5d36b76-438b-4df0-a582-cd3041ed942e",
+      "excerpt": "Máy số một kho A báo E3, rung nhẹ",
+      "offsetMs": 0
+    }
+  },
+  "assetSerial": null,
+  "errorCode": {
+    "value": "E3",
+    "source": {
+      "kind": "transcript",
+      "evidenceId": "e5d36b76-438b-4df0-a582-cd3041ed942e",
+      "excerpt": "báo E3",
+      "offsetMs": 2100
+    }
+  },
+  "suggestedMaterials": [],
+  "needsReview": true
+}

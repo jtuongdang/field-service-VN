@@ -1,0 +1,189 @@
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
+using FieldService.Api.Domain;
+using FieldService.Api.Media;
+using FieldService.Api.Storage;
+using Microsoft.EntityFrameworkCore;
+
+namespace FieldService.Api.Intake;
+
+public sealed record CaptureSubmit(Guid CaptureId, Guid RunId, Guid WorkOrderId, Guid? AudioAttachmentId, Guid? ImageAttachmentId, string? ManualText);
+public sealed record ReviewField(string Kind, Guid NoteId, string Value);
+public sealed record ExtractionReview(Guid RunId, Guid WorkOrderId, List<ReviewField> Fields);
+
+public sealed class Captures
+{
+    private readonly Unit _u;
+    private readonly WorkOrders _orders;
+    private readonly IDraftExtractor _draft;
+    public Captures(Unit u, WorkOrders orders, IDraftExtractor draft) { _u = u; _orders = orders; _draft = draft; }
+    private AppDb Db => _u.Db;
+    private Actor A => _u.Actor;
+
+    public async Task<ExtractionRun> Submit(CaptureSubmit c, DateTimeOffset at)
+    {
+        var wo = await _orders.Load(c.WorkOrderId);
+        var text = Clean.Text(c.ManualText, 4000, "Nội dung nhập tay");
+        if (c.AudioAttachmentId == null && c.ImageAttachmentId == null && text == null) throw DomainException.Invalid("empty_capture", "Cần bản ghi âm, ảnh hoặc nội dung nhập tay.");
+        foreach (var (id, audio) in new[] { (c.AudioAttachmentId, true), (c.ImageAttachmentId, false) })
+            if (id is Guid mid && !await Db.Attachments.AnyAsync(x => x.TenantId == A.TenantId && x.Id == mid && x.WorkOrderId == wo.Id && x.Status == MediaStatus.Ready && (x.Kind == "audio") == audio))
+                throw DomainException.Conflict("media_not_ready", "Tệp đính kèm chưa sẵn sàng.");
+        Db.CaptureBundles.Add(new CaptureBundle { TenantId = A.TenantId, Id = c.CaptureId, WorkOrderId = wo.Id, AudioAttachmentId = c.AudioAttachmentId, ImageAttachmentId = c.ImageAttachmentId, ManualText = text, ByUserId = A.UserId, CreatedAt = _u.Now });
+        var run = new ExtractionRun { TenantId = A.TenantId, Id = c.RunId, WorkOrderId = wo.Id, CaptureId = c.CaptureId, Status = RunStatus.Queued, Provider = _draft.Name, ProviderVersion = _draft.Version, CreatedAt = _u.Now };
+        Db.ExtractionRuns.Add(run);
+        _u.Audit("capture.submit", "capture", c.CaptureId, wo.Id, new { hasAudio = c.AudioAttachmentId != null, hasImage = c.ImageAttachmentId != null }, at);
+        _u.Touch(wo.Id);
+        return run;
+    }
+
+    /// <summary>Người dùng duyệt từng trường. Lưu cả giá trị gợi ý và giá trị cuối để đo tỷ lệ sửa.</summary>
+    public async Task<ExtractionRun> Review(ExtractionReview c, DateTimeOffset at)
+    {
+        var run = await Db.ExtractionRuns.SingleOrDefaultAsync(x => x.TenantId == A.TenantId && x.Id == c.RunId && x.WorkOrderId == c.WorkOrderId) ?? throw DomainException.NotFound("Không tìm thấy gợi ý.");
+        if (run.Status is not (RunStatus.NeedsReview or RunStatus.NeedsManual or RunStatus.Failed)) throw DomainException.Conflict("bad_status", "Gợi ý này đã được duyệt hoặc chưa xử lý xong.", new { serverStatus = run.Status });
+        if (c.Fields.Count > 30) throw DomainException.Invalid("too_many", "Quá nhiều trường.");
+        var draft = run.DraftJson == null ? null : JsonNode.Parse(run.DraftJson);
+        var log = new List<object>();
+        foreach (var f in c.Fields)
+        {
+            var key = f.Kind switch { "symptom" => "symptom", "errorCode" => "errorCode", "serial" => "assetSerial", "note" => null, _ => throw DomainException.Invalid("bad_kind", "Trường duyệt không hợp lệ.") };
+            var suggested = key == null ? null : draft?[key]?["value"]?.GetValue<string>();
+            await _orders.AddNote(new NoteAdd(f.NoteId, c.WorkOrderId, f.Kind, f.Value), at, suggested == null ? "manual" : "ai-reviewed", run.Id);
+            log.Add(new { f.Kind, suggested, final = f.Value, edited = suggested != null && suggested != f.Value });
+        }
+        run.ReviewJson = JsonSerializer.Serialize(log, Json.Web);
+        run.Status = RunStatus.Reviewed; run.ReviewedBy = A.UserId; run.ReviewedAt = _u.Now;
+        _u.Audit("extraction.review", "extraction", run.Id, run.WorkOrderId, new { fields = log.Count, run.Provider, run.IsFixture }, at);
+        _u.Touch(run.WorkOrderId);
+        return run;
+    }
+}
+
+/// <summary>Xử lý một lượt trích xuất. Không có đường gọi tới báo giá, xác nhận, an toàn hay hóa đơn.</summary>
+public sealed class ExtractionProcessor
+{
+    private static readonly Regex Suspicious = new(@"bỏ qua\s+(mọi|các|toàn bộ|tất cả)|ignore\s+(all|any|previous)|system prompt|(duyệt|phát hành|xuất)\s+(báo giá|hóa đơn|hoá đơn)|<\s*script|\bcurl\b|https?://", RegexOptions.IgnoreCase, TimeSpan.FromMilliseconds(200));
+    private readonly AppDb _db; private readonly Unit _u; private readonly MediaStore _media;
+    private readonly ITranscriber _speech; private readonly IImageExtractor _ocr; private readonly IDraftExtractor _draft; private readonly ILogger<ExtractionProcessor> _log;
+    public ExtractionProcessor(AppDb db, Unit u, MediaStore media, ITranscriber speech, IImageExtractor ocr, IDraftExtractor draft, ILogger<ExtractionProcessor> log)
+    { _db = db; _u = u; _media = media; _speech = speech; _ocr = ocr; _draft = draft; _log = log; }
+
+    public async Task<bool> ProcessNext(CancellationToken ct)
+    {
+        // Lượt đang chạy quá 5 phút được coi là tiến trình cũ đã dừng.
+        var stale = DateTimeOffset.UtcNow.AddMinutes(-5);
+        var run = await _db.ExtractionRuns.AsNoTracking().Where(x => x.Status == RunStatus.Queued || (x.Status == RunStatus.Running && x.FinishedAt == null && x.CreatedAt < stale)).OrderBy(x => x.CreatedAt).FirstOrDefaultAsync(ct);
+        if (run == null) return false;
+        if (await _db.ExtractionRuns.Where(x => x.TenantId == run.TenantId && x.Id == run.Id && x.Status == run.Status).ExecuteUpdateAsync(s => s.SetProperty(x => x.Status, RunStatus.Running), ct) == 0) return true;
+
+        var warnings = new List<string>();
+        string? transcript = null, ocr = null, draftJson = null;
+        var fixture = false;
+        var status = RunStatus.NeedsManual;
+        try
+        {
+            var cap = await _db.CaptureBundles.AsNoTracking().SingleAsync(x => x.TenantId == run.TenantId && x.Id == run.CaptureId, ct);
+            var evidence = new List<Evidence>();
+            if (cap.ManualText != null) evidence.Add(new Evidence("manual", cap.Id, cap.ManualText));
+            if (cap.AudioAttachmentId is Guid aid && await Input(run.TenantId, aid, ct) is MediaInput audio)
+            {
+                var r = await _speech.Transcribe(audio, ct);
+                transcript = r.Text; fixture |= _speech.IsFixture && r.Text != null;
+                if (r.Warning != null) warnings.Add(r.Warning);
+                if (r.Text != null) evidence.Add(new Evidence("transcript", aid, r.Text));
+            }
+            if (cap.ImageAttachmentId is Guid iid && await Input(run.TenantId, iid, ct) is MediaInput image)
+            {
+                var r = await _ocr.Read(image, ct);
+                ocr = r.Text; fixture |= _ocr.IsFixture && r.Text != null;
+                if (r.Warning != null) warnings.Add(r.Warning);
+                if (r.Text != null) evidence.Add(new Evidence("imageOcr", iid, r.Text));
+            }
+            if (evidence.Any(e => Suspicious.IsMatch(e.Text))) warnings.Add("Nguồn có nội dung giống chỉ dẫn cho hệ thống. Nội dung này chỉ được coi là dữ liệu; hãy kiểm tra kỹ.");
+            if (evidence.Count > 0)
+            {
+                var node = await _draft.Draft(evidence, ct);
+                (draftJson, var problems) = Vet(node, evidence);
+                warnings.AddRange(problems);
+                if (draftJson != null) status = RunStatus.NeedsReview;
+            }
+        }
+        catch (Exception e) when (e is not OperationCanceledException || !ct.IsCancellationRequested)
+        {
+            _log.LogWarning("Trích xuất {RunId} lỗi {Type}", run.Id, e.GetType().Name);
+            warnings.Add("Bộ gợi ý không trả kết quả. Bản thu vẫn được giữ, hãy nhập tay.");
+            status = RunStatus.Failed;
+        }
+        await _u.Run(new Actor(run.TenantId, Guid.Empty, Role.Owner, "worker"), async () =>
+        {
+            var row = await _db.ExtractionRuns.SingleAsync(x => x.TenantId == run.TenantId && x.Id == run.Id, ct);
+            row.Status = status; row.Transcript = transcript; row.OcrText = ocr; row.DraftJson = draftJson; row.IsFixture = fixture;
+            row.WarningsJson = JsonSerializer.Serialize(warnings, Json.Web); row.FinishedAt = _u.Now; row.Provider = _draft.Name; row.ProviderVersion = _draft.Version;
+            _u.Audit("extraction.finish", "extraction", row.Id, row.WorkOrderId, new { row.Status, row.Provider, row.ProviderVersion, row.IsFixture });
+            _u.Touch(row.WorkOrderId);
+            return true;
+        }, ct);
+        return true;
+    }
+
+    private async Task<MediaInput?> Input(Guid tenant, Guid id, CancellationToken ct)
+    {
+        var m = await _db.Attachments.AsNoTracking().SingleOrDefaultAsync(x => x.TenantId == tenant && x.Id == id && x.Status == MediaStatus.Ready, ct);
+        return m == null ? null : new MediaInput(m.Id, m.Mime, await _media.ForProcessing(m));
+    }
+
+    /// <summary>
+    /// Đầu ra phải đúng schema. Mỗi giá trị phải trỏ tới nguồn có thật và đoạn trích phải nằm trong nguồn; nếu không, trường đó bị để trống.
+    /// </summary>
+    public static (string? Json, List<string> Problems) Vet(JsonNode? node, IReadOnlyList<Evidence> evidence)
+    {
+        var problems = new List<string>();
+        if (node == null) return (null, new() { "Bộ gợi ý không trả dữ liệu." });
+        var errors = SchemaCheck.FieldCapture.Validate(JsonSerializer.SerializeToElement(node));
+        if (errors.Count > 0) return (null, new() { "Gợi ý sai cấu trúc nên bị loại: " + string.Join("; ", errors.Take(3)) });
+        static string N(string s) => Regex.Replace(s.Normalize(), @"\s+", " ").Trim().ToLowerInvariant();
+        bool Grounded(JsonNode src, string? value)
+        {
+            var e = evidence.FirstOrDefault(x => x.Id.ToString() == src["evidenceId"]!.GetValue<string>() && x.Kind == src["kind"]!.GetValue<string>());
+            return e != null && N(e.Text).Contains(N(src["excerpt"]!.GetValue<string>())) && (value == null || N(e.Text).Contains(N(value)));
+        }
+        var o = node.AsObject();
+        foreach (var (key, label, strict) in new[] { ("symptom", "Triệu chứng", false), ("assetSerial", "Serial", true), ("errorCode", "Mã lỗi", true) })
+            if (o[key] is JsonObject f && !Grounded(f["source"]!, strict ? f["value"]!.GetValue<string>() : null)) { o[key] = null; problems.Add($"{label}: gợi ý không có trong nguồn nên đã để trống."); }
+        var keep = o["suggestedMaterials"]!.AsArray().Where(x => Grounded(x!["source"]!, null)).Select(x => JsonNode.Parse(x!.ToJsonString())).ToArray();
+        if (keep.Length != o["suggestedMaterials"]!.AsArray().Count) problems.Add("Đã bỏ vật tư gợi ý không có nguồn.");
+        o["suggestedMaterials"] = new JsonArray(keep);
+        return (o.ToJsonString(), problems);
+    }
+}
+
+public sealed class Worker : BackgroundService
+{
+    private readonly IServiceScopeFactory _scopes; private readonly ILogger<Worker> _log;
+    public Worker(IServiceScopeFactory scopes, ILogger<Worker> log) { _scopes = scopes; _log = log; }
+
+    protected override async Task ExecuteAsync(CancellationToken ct)
+    {
+        var nextPurge = DateTimeOffset.MinValue;
+        while (!ct.IsCancellationRequested)
+        {
+            var busy = false;
+            try
+            {
+                await using var s = _scopes.CreateAsyncScope();
+                busy = await s.ServiceProvider.GetRequiredService<ExtractionProcessor>().ProcessNext(ct);
+                if (DateTimeOffset.UtcNow > nextPurge)
+                {
+                    nextPurge = DateTimeOffset.UtcNow.AddMinutes(5);
+                    await using var p = _scopes.CreateAsyncScope();
+                    var n = await p.ServiceProvider.GetRequiredService<MediaStore>().Purge(ct);
+                    if (n > 0) _log.LogInformation("Đã xóa {Count} tệp tới hạn lưu", n);
+                }
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { return; }
+            catch (Exception e) { _log.LogWarning("Worker gặp lỗi {Type}", e.GetType().Name); }
+            try { await Task.Delay(busy ? 50 : 1000, ct); } catch (OperationCanceledException) { return; }
+        }
+    }
+}
