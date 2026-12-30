@@ -1,5 +1,6 @@
 using System.Text.Json;
 using FieldService.Api.Domain;
+using FieldService.Api.Intake;
 using FieldService.Api.Storage;
 using Microsoft.EntityFrameworkCore;
 
@@ -54,6 +55,13 @@ public static class Views
         var consents = await By(db.Consents.Where(x => wid.Contains(x.WorkOrderId)), x => x.WorkOrderId);
         var runs = await By(db.ExtractionRuns.Where(x => wid.Contains(x.WorkOrderId)), x => x.WorkOrderId);
         var caps = (await By(db.CaptureBundles.Where(x => wid.Contains(x.WorkOrderId)), x => x.WorkOrderId)).SelectMany(x => x.Value).ToDictionary(x => x.Id);
+        // Máy chủ cũ có thể đã hẹn xóa tệp nhưng chưa dọn phần chép lời.
+        var unavailable = media.Values.SelectMany(x => x)
+            .Where(m => m.Kind == "audio" && (m.Status == MediaStatus.Purged || m.PurgeAfter <= DateTimeOffset.UtcNow))
+            .Select(m => m.Id).ToHashSet();
+        foreach (var run in runs.Values.SelectMany(x => x))
+            if (caps.GetValueOrDefault(run.CaptureId)?.AudioAttachmentId is Guid id && unavailable.Contains(id))
+                Captures.RemoveAudioEvidence(run);
         var quotes = await By(db.Quotes.Include(x => x.Lines).Where(x => wid.Contains(x.WorkOrderId)), x => x.WorkOrderId);
         var snaps = await By(db.AcceptanceSnapshots.Where(x => wid.Contains(x.WorkOrderId)), x => x.WorkOrderId);
         var confs = (await By(db.AcceptanceConfirmations.Where(x => wid.Contains(x.WorkOrderId)), x => x.WorkOrderId)).SelectMany(x => x.Value).ToDictionary(x => x.SnapshotId);

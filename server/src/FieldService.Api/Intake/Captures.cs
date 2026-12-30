@@ -25,6 +25,17 @@ public sealed class Captures
     private AppDb Db => _u.Db;
     private Actor A => _u.Actor;
 
+    internal static async Task RemoveAudioEvidence(Unit u, Guid?[] audio, CancellationToken ct)
+    {
+        var runs = await u.Db.ExtractionRuns.Where(r => r.TenantId == u.Actor.TenantId
+            && u.Db.CaptureBundles.Any(c => c.TenantId == r.TenantId && c.Id == r.CaptureId && audio.Contains(c.AudioAttachmentId))).ToListAsync(ct);
+        foreach (var run in runs)
+        {
+            RemoveAudioEvidence(run);
+            u.Touch(run.WorkOrderId);
+        }
+    }
+
     /// <summary>Xóa phần dự thảo lấy từ giọng nói, giữ nguồn khác và giá trị cuối đã duyệt.</summary>
     internal static void RemoveAudioEvidence(ExtractionRun run)
     {
@@ -92,8 +103,9 @@ public sealed class Captures
         var run = await Db.ExtractionRuns.SingleOrDefaultAsync(x => x.TenantId == A.TenantId && x.Id == c.RunId && x.WorkOrderId == c.WorkOrderId) ?? throw DomainException.NotFound("Không tìm thấy gợi ý.");
         if (run.Status is not (RunStatus.NeedsReview or RunStatus.NeedsManual or RunStatus.Failed)) throw DomainException.Conflict("bad_status", "Gợi ý này đã được duyệt hoặc chưa xử lý xong.", new { serverStatus = run.Status });
         if (c.Fields.Count > 30) throw DomainException.Invalid("too_many", "Quá nhiều trường.");
-        var draft = run.DraftJson == null ? null : JsonNode.Parse(run.DraftJson);
         var withdrawnAt = await VoiceWithdrawnAt(run);
+        if (withdrawnAt != null) RemoveAudioEvidence(run);
+        var draft = run.DraftJson == null ? null : JsonNode.Parse(run.DraftJson);
         var voiceClosed = withdrawnAt != null && at >= withdrawnAt;
         var log = new List<object>();
         foreach (var f in c.Fields)
@@ -104,10 +116,12 @@ public sealed class Captures
             var suggested = field?["value"]?.GetValue<string>();
             if (voiceClosed)
             {
-                var spoken = field?["source"]?["kind"]?.GetValue<string>() == "transcript";
-                if (f.SuggestedFrom == "transcript" || (f.SuggestedFrom == null && spoken && f.Value.Trim() == suggested))
+                var source = field?["source"]?["kind"]?.GetValue<string>();
+                // Máy cũ không gửi nguồn. Sau khi dọn bản nháp, chỉ còn xác minh được
+                // gợi ý từ nguồn khác và ghi chú tự do. Yêu cầu nhập lại trường mơ hồ.
+                var unknown = key != null && f.SuggestedFrom == null && source is not ("imageOcr" or "manual");
+                if (f.SuggestedFrom == "transcript" || unknown)
                     throw DomainException.Conflict("audio_unavailable", "Người nói đã rút đồng ý ghi âm nên không lưu được gợi ý lấy từ giọng nói. Hãy nhập tay nội dung cần giữ.");
-                if (spoken) suggested = null;
             }
             // Dự thảo có thể đã bị dọn trước khi lệnh duyệt tới, nên dựa thêm vào nguồn mà máy ghi lại lúc duyệt.
             var fromAi = suggested != null || f.SuggestedFrom is not (null or "none");

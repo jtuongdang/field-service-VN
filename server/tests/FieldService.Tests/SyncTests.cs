@@ -254,17 +254,24 @@ public class MediaTests : IClassFixture<Server>
         var source = before.GetProperty("draft").GetProperty("symptom").GetProperty("source");
         Assert.Equal("transcript", source.GetProperty("kind").GetString());
         Assert.Contains("Máy số một", source.GetProperty("excerpt").GetString());
+        var original = await _s.With(db => db.ExtractionRuns.Where(x => x.Id == run).Select(x => x.DraftJson).SingleAsync());
         await tech.Applied(Client.Op("consent.withdraw", wo, new { workOrderId = wo, consentId = consent }));
+        Assert.Null(await _s.With(db => db.ExtractionRuns.Where(x => x.Id == run).Select(x => x.DraftJson).SingleAsync()));
         if (legacy)
         {
             // Mô phỏng dữ liệu cũ đã xóa tệp và transcript nhưng còn nguyên dự thảo.
-            var original = await _s.With(db => db.ExtractionRuns.Where(x => x.Id == run).Select(x => x.DraftJson).SingleAsync());
             Assert.Equal(1, await Purge());
             await _s.With(db => db.ExtractionRuns.Where(x => x.Id == run).ExecuteUpdateAsync(s =>
                 s.SetProperty(x => x.DraftJson, original).SetProperty(x => x.Status, RunStatus.NeedsReview)));
         }
 
-        var cursor = (await tech.Get($"/bootstrap?deviceId={tech.Device}")).Body.GetProperty("cursor").GetString();
+        var immediate = (await tech.Get($"/extractions/{run}")).Body;
+        Assert.Equal(JsonValueKind.Null, immediate.GetProperty("transcript").ValueKind);
+        Assert.Equal(JsonValueKind.Null, immediate.GetProperty("draft").ValueKind);
+        var bootstrap = (await tech.Get($"/bootstrap?deviceId={tech.Device}")).Body;
+        var cached = bootstrap.GetProperty("workOrders").EnumerateArray().Single(w => w.GetProperty("id").GetGuid() == wo);
+        Assert.Equal(JsonValueKind.Null, cached.GetProperty("runs")[0].GetProperty("draft").ValueKind);
+        var cursor = bootstrap.GetProperty("cursor").GetString();
         Assert.Equal(legacy ? 0 : 1, await Purge());
         var pull = (await tech.Get($"/sync/pull?deviceId={tech.Device}&cursor={cursor}")).Body;
         var order = Assert.Single(pull.GetProperty("workOrders").EnumerateArray());
@@ -337,10 +344,10 @@ public class MediaTests : IClassFixture<Server>
         var rejected = await t.Push(Client.Op("capture.submit", wo, new { captureId = Guid.NewGuid(), runId = Guid.NewGuid(), workOrderId = wo, audioAttachmentId = audio, imageAttachmentId = (Guid?)null, manualText = (string?)null }));
         Assert.Equal("media_not_ready", Assert.Single(rejected).GetProperty("code").GetString());
 
-        // Thiết bị đã nhận việc rút trước khi worker xóa tệp và bản chép lời.
+        // Đã ẩn nguồn ngay khi rút, trước khi worker xóa tệp.
         var before = (await t.Get($"/bootstrap?deviceId={t.Device}")).Body;
         var cached = before.GetProperty("workOrders").EnumerateArray().Single(w => w.GetProperty("id").GetGuid() == wo);
-        Assert.Equal(JsonValueKind.String, Assert.Single(cached.GetProperty("runs").EnumerateArray()).GetProperty("transcript").ValueKind);
+        Assert.Equal(JsonValueKind.Null, Assert.Single(cached.GetProperty("runs").EnumerateArray()).GetProperty("transcript").ValueKind);
         var cursor = before.GetProperty("cursor").GetString();
         Assert.Equal(2, await Purge());
 

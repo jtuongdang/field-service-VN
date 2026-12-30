@@ -1,4 +1,5 @@
 using System.Text.Json;
+using FieldService.Api.Intake;
 using FieldService.Api.Storage;
 using Microsoft.EntityFrameworkCore;
 
@@ -406,8 +407,13 @@ public sealed class WorkOrders
         var k = await Db.Consents.SingleOrDefaultAsync(x => x.TenantId == A.TenantId && x.Id == c.ConsentId && x.WorkOrderId == wo.Id) ?? throw DomainException.NotFound();
         k.WithdrawnAt ??= _u.Now;
         // NĐ 356/2025 Điều 5 khoản 2: thực hiện trong 15 ngày. Tệp vào lịch xóa, hồ sơ chứng từ đã ký giữ nguyên.
-        foreach (var m in await Db.Attachments.Where(x => x.TenantId == A.TenantId && x.ConsentId == k.Id).ToListAsync())
+        var files = await Db.Attachments.Where(x => x.TenantId == A.TenantId && x.ConsentId == k.Id).ToListAsync();
+        foreach (var m in files)
             if (m.PurgeAfter == null || m.PurgeAfter > _u.Now) m.PurgeAfter = _u.Now;
+        // Dọn dữ liệu đọc được qua API trong cùng giao dịch. Worker xóa tệp trên đĩa sau.
+        var audio = files.Where(m => m.Kind == "audio").Select(m => (Guid?)m.Id).ToArray();
+        if (audio.Length > 0)
+            await Captures.RemoveAudioEvidence(_u, audio, default);
         _u.Audit("consent.withdraw", "consent", k.Id, wo.Id, null, at);
         _u.Touch(wo.Id);
         return k;

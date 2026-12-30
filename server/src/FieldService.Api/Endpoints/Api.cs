@@ -249,6 +249,10 @@ public static class Api
             var a = h.Actor();
             var r = await db.ExtractionRuns.AsNoTracking().SingleOrDefaultAsync(x => x.TenantId == a.TenantId && x.Id == id) ?? throw DomainException.NotFound();
             await One(db, a, r.WorkOrderId, default);
+            if (await db.CaptureBundles.AnyAsync(c => c.TenantId == a.TenantId && c.Id == r.CaptureId &&
+                db.Attachments.Any(m => m.TenantId == c.TenantId && m.Id == c.AudioAttachmentId
+                    && (m.Status == MediaStatus.Purged || m.PurgeAfter <= DateTimeOffset.UtcNow))))
+                Captures.RemoveAudioEvidence(r);
             return Results.Ok(Views.RunView(r));
         });
         api.MapPost("/extractions/{id:guid}/review", async (Guid id, ExtractionReview c, HttpContext h, Unit u, Captures s) => Results.Ok(Views.RunView(await u.Run(h.Actor(), () => s.Review(c with { RunId = id }, DateTimeOffset.UtcNow)))));

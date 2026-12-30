@@ -256,14 +256,7 @@ public sealed class MediaStore
             m.Status = MediaStatus.Purged;
             _u.Touch(m.WorkOrderId);
         }
-        var removed = files.Select(x => (Guid?)x.Id).ToArray();
-        var runs = await _u.Db.ExtractionRuns.Where(r => r.TenantId == tenant
-            && _u.Db.CaptureBundles.Any(c => c.TenantId == r.TenantId && c.Id == r.CaptureId && removed.Contains(c.AudioAttachmentId))).ToListAsync(ct);
-        foreach (var run in runs)
-        {
-            Captures.RemoveAudioEvidence(run);
-            _u.Touch(run.WorkOrderId);
-        }
+        await Captures.RemoveAudioEvidence(_u, files.Select(x => (Guid?)x.Id).ToArray(), ct);
         return pending.Count;
     }, ct);
 }

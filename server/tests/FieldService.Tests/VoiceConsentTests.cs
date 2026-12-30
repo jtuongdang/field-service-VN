@@ -139,12 +139,15 @@ public class VoiceReviewTests : IClassFixture<Server>
     [InlineData("transcript", false)]
     [InlineData("transcript", true)]
     [InlineData(null, false)] // Bản ứng dụng cũ chưa gửi nguồn gợi ý.
+    [InlineData(null, true)]
     public async Task Voice_suggestion_cannot_be_approved_after_withdrawal(string? from, bool purged)
     {
         var (tech, wo, consent, run, symptom) = await Drafted();
         await Voice.Withdraw(tech, wo, consent);
         if (purged) await PurgeDraft(run);
-        var r = Assert.Single(await tech.Push(Review(wo, run, symptom, from)));
+        var oldClient = Client.Op("extraction.review", wo, new { runId = run, workOrderId = wo,
+            fields = new[] { new { kind = "symptom", noteId = Guid.NewGuid(), value = symptom } } });
+        var r = Assert.Single(await tech.Push(from == null ? oldClient : Review(wo, run, symptom, from)));
         Assert.Equal("conflict", r.GetProperty("status").GetString());
         Assert.Equal("audio_unavailable", r.GetProperty("code").GetString());
         Assert.Empty(await Sources(wo));

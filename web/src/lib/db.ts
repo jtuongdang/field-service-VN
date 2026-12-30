@@ -4,6 +4,8 @@ import type { Catalog, Order } from './types';
 export type ItemStatus = 'pending' | 'sending' | 'applied' | 'attention';
 export interface OutboxItem {
   seq?: number; id: string; kind: 'op' | 'media'; workOrderId: string; type: string; baseVersion: number | null; capturedAt: string;
+  /** Phiên bản máy chủ đã chọn khi giải quyết xung đột, có thể mới hơn bản đang lưu trên máy. */
+  acceptedVersion?: number;
   /** Mọi mục cục bộ phải xong trước mục này, gồm cả tệp. */
   after: string[];
   payload: Record<string, unknown>; status: ItemStatus; attempts: number; appliedAt: number | null;

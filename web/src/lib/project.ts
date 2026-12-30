@@ -7,7 +7,7 @@ export const TRANSITIONS = ['wo.start', 'wo.wait', 'wo.resume', 'wo.complete', '
 /** Chồng một mục trong hàng đợi lên bản máy chủ. Bản máy chủ trong IndexedDB không bao giờ bị sửa tại chỗ. */
 export function apply(o: Order, i: OutboxItem): Order {
   const p = i.payload as any;
-  const next = TRANSITIONS.includes(i.type) ? { ...o, version: o.version + 1 } : { ...o };
+  const next = TRANSITIONS.includes(i.type) ? { ...o, version: Math.max(o.version, i.baseVersion ?? 0) + 1 } : { ...o };
   switch (i.type) {
     case 'wo.start':
       return { ...next, status: 'InProgress', visits: [...o.visits, { id: p.visitId, startedAt: i.capturedAt, endedAt: null }] };
@@ -23,7 +23,7 @@ export function apply(o: Order, i: OutboxItem): Order {
       return { ...next, notes: [...o.notes, { id: p.id, kind: p.kind, text: p.text, source: 'manual', localRecordedAt: i.capturedAt, receivedAt: null }] };
     case 'checklist.set': {
       const old = o.results.find((r) => r.itemKey === p.itemKey);
-      const r: ChecklistResult = { itemKey: p.itemKey, state: p.state, value: p.value, note: p.note, version: (old?.version ?? 0) + 1, recordedAt: i.capturedAt };
+      const r: ChecklistResult = { itemKey: p.itemKey, state: p.state, value: p.value, note: p.note, version: Math.max(old?.version ?? 0, i.baseVersion ?? 0) + 1, recordedAt: i.capturedAt };
       return { ...next, results: [...o.results.filter((x) => x.itemKey !== p.itemKey), r] };
     }
     case 'material.use':
@@ -37,7 +37,7 @@ export function apply(o: Order, i: OutboxItem): Order {
     case 'consent.record':
       return { ...next, consents: [...o.consents, { id: p.id, purpose: p.purpose, subjectName: p.subjectName, granted: p.granted, noticeVersion: p.noticeVersion, recordedAt: i.capturedAt, withdrawnAt: null }] };
     case 'consent.withdraw':
-      return { ...next, consents: o.consents.map((c) => (c.id === p.consentId ? { ...c, withdrawnAt: i.capturedAt } : c)) };
+      return { ...next, consents: o.consents.map((c) => (c.id === p.consentId && !c.withdrawnAt ? { ...c, withdrawnAt: i.capturedAt } : c)) };
     case 'quote.decide':
       return { ...next, quotes: o.quotes.map((q) => (q.id === p.quoteId ? { ...q, status: p.decision === 'accept' ? 'Accepted' : 'Rejected', decidedByName: p.customerName, decidedAt: i.capturedAt } : q)) };
     case 'acceptance.record':
@@ -78,22 +78,25 @@ export function project(order: Order, items: OutboxItem[]): Order {
 }
 
 /** Rút đồng ý có hiệu lực ngay trên máy: ẩn bản ghi, bản chép lời và gợi ý từ giọng nói, không chờ máy chủ xóa. Gợi ý từ nguồn khác được giữ. */
-function hideWithdrawnVoice(o: Order): Order {
+export function hideWithdrawnVoice(o: Order, archived = false): Order {
   const withdrawn = new Set(o.consents.filter((c) => c.withdrawnAt).map((c) => c.id));
-  const voice = new Set(o.attachments.filter((a) => a.kind === 'audio' && a.consentId && withdrawn.has(a.consentId)).map((a) => a.id));
-  if (!voice.size) return o;
+  const voice = new Set(o.attachments.filter((a) => a.kind === 'audio' && (archived || a.status === 'Purged' || (a.consentId && withdrawn.has(a.consentId)))).map((a) => a.id));
+  if (!archived && !voice.size) return o;
   return {
     ...o,
+    // Phiếu bị gỡ chỉ còn dữ liệu cần để xử lý hàng đợi. Không suy đoán trạng thái đồng ý trên máy chủ.
+    consents: archived ? o.consents.filter((c) => c.purpose !== 'audio' || c.withdrawnAt) : o.consents,
     attachments: o.attachments.map((a) => (voice.has(a.id) ? { ...a, status: 'Purged' as const } : a)),
     runs: o.runs.map((r) => {
-      if (!r.audioAttachmentId || !voice.has(r.audioAttachmentId)) return r;
+      if (!r.audioAttachmentId || (!archived && !voice.has(r.audioAttachmentId))) return r;
       const keep = <T extends { source: Observation['source'] }>(x: T | null) => (x?.source.kind === 'transcript' ? null : x);
       const d = r.draft && {
         ...r.draft, symptom: keep(r.draft.symptom), assetSerial: keep(r.draft.assetSerial), errorCode: keep(r.draft.errorCode),
         suggestedMaterials: r.draft.suggestedMaterials.filter((m) => m.source.kind !== 'transcript'),
       };
       const draft = d && (d.symptom || d.assetSerial || d.errorCode || d.suggestedMaterials.length) ? d : null;
-      return { ...r, transcript: null, draft, status: !draft && r.status === 'NeedsReview' ? 'NeedsManual' as const : r.status };
+      // Nhật ký duyệt có thể chứa giá trị gợi ý cũ. Giá trị đã duyệt vẫn nằm trong notes.
+      return { ...r, transcript: null, draft, review: null, status: !draft && r.status === 'NeedsReview' ? 'NeedsManual' as const : r.status };
     }),
   };
 }

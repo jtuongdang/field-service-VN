@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { clean } from '../lib/canonical';
 import { MAX_AUDIO, MAX_SECONDS, prepareImage } from '../lib/image';
 import type { Order, Run } from '../lib/types';
@@ -26,8 +26,13 @@ export function SpeakDialog({ order, onClose }: { order: Order; onClose: () => v
   const [busy, run] = useBusy();
   const [asking, setAsking] = useState(false);
   const stream = useRef<MediaStream | null>(null);
-  const stop = () => { stream.current?.getTracks().forEach((t) => t.stop()); stream.current = null; };
-  useEffect(() => stop, []);
+  const request = useRef(0);
+  const stop = () => {
+    request.current++;
+    stream.current?.getTracks().forEach((t) => t.stop());
+    stream.current = null;
+  };
+  useLayoutEffect(() => stop, []);
   useEffect(() => () => { if (clip) URL.revokeObjectURL(clip.url); }, [clip]);
   useEffect(() => {
     if (!rec) return;
@@ -43,16 +48,26 @@ export function SpeakDialog({ order, onClose }: { order: Order; onClose: () => v
     setError(null); setClip(null); setSecs(0);
     if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') return setError('Trình duyệt này không hỗ trợ ghi âm, hoặc trang chưa chạy trên HTTPS. Chọn tệp hoặc nhập tay.');
     setAsking(true);
+    const token = ++request.current;
     try {
-      stream.current = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const input = await navigator.mediaDevices.getUserMedia({ audio: true });
+      // Trình duyệt vẫn có thể trả quyền sau khi hộp thoại đã đóng.
+      if (token !== request.current) { input.getTracks().forEach((t) => t.stop()); return; }
+      stream.current = input;
       setAsking(false);
       const type = ['audio/webm;codecs=opus', 'audio/mp4', 'audio/ogg'].find((t) => MediaRecorder.isTypeSupported(t));
       const r = new MediaRecorder(stream.current, type ? { mimeType: type, audioBitsPerSecond: 32_000 } : {});
       const parts: Blob[] = [];
       r.ondataavailable = (e) => { if (e.data.size) parts.push(e.data); };
-      r.onstop = () => { stop(); setRec(null); take(new Blob(parts, { type: r.mimeType })); };
+      r.onstop = () => {
+        if (token !== request.current) return;
+        stop(); setRec(null); take(new Blob(parts, { type: r.mimeType }));
+      };
       r.start(1000); setRec(r);
-    } catch (e) { setAsking(false); stop(); setError(micError(e)); }
+    } catch (e) {
+      if (token !== request.current) return;
+      setAsking(false); stop(); setError(micError(e));
+    }
   };
   const save = () => run(async () => {
     const subjectName = clean(who);
@@ -126,22 +141,28 @@ const FIELDS = [['symptom', 'symptom', 'Triệu chứng'], ['errorCode', 'errorC
 
 export function ReviewDialog({ order, run, onClose }: { order: Order; run: Run; onClose: () => void }) {
   const { store } = useStore();
-  // Chỉ lưu phần người dùng sửa. Khi đồng bộ xóa nguồn, các giá trị gợi ý cũ cũng biến mất.
-  const [edits, setEdits] = useState<Record<string, string>>({});
-  const v = Object.fromEntries(FIELDS.map(([k, d]) => [k, edits[k] ?? run.draft?.[d]?.value ?? '']));
+  // Giữ nguồn lúc bắt đầu sửa để phần chép lời đã chỉnh không trở thành nhập tay khi mất nguồn.
+  const [edits, setEdits] = useState<Record<string, { value: string; source: string }>>({});
+  const v = Object.fromEntries(FIELDS.map(([k, d]) => [k, edits[k]?.value ?? run.draft?.[d]?.value ?? '']));
   const [note, setNote] = useState('');
   const [ok, setOk] = useState(false);
+  const voice = FIELDS.some(([, d]) => run.draft?.[d]?.source.kind === 'transcript');
+  useLayoutEffect(() => {
+    if (voice) return;
+    setEdits((old) => Object.fromEntries(Object.entries(old).filter(([, edit]) => edit.source !== 'transcript')));
+    setOk(false);
+  }, [voice]);
   const [tab, setTab] = useState<'src' | 'form'>('form');
   const audio = order.attachments.find((a) => a.id === run.audioAttachmentId), image = order.attachments.find((a) => a.id === run.imageAttachmentId);
   const url = useFileUrl(audio?.id ?? null, audio?.status === 'Ready');
   const audioUrl = audio?.status === 'Purged' ? null : url;
   const imageUrl = useFileUrl(image?.id ?? null, image?.status === 'Ready');
-  const fields = [...FIELDS.map(([k, d]) => ({ kind: k as string, value: clean(v[k]), suggestedFrom: run.draft?.[d]?.source.kind ?? 'none' })), { kind: 'note', value: clean(note), suggestedFrom: 'none' }]
+  const fields = [...FIELDS.map(([k, d]) => ({ kind: k as string, value: clean(v[k]), suggestedFrom: edits[k]?.source ?? run.draft?.[d]?.source.kind ?? 'none' })), { kind: 'note', value: clean(note), suggestedFrom: 'none' }]
     .filter((f) => f.value).map((f) => ({ ...f, noteId: crypto.randomUUID() }));
   const [saving, setSaving] = useState(false);
   // Gợi ý có thể được duyệt ở máy khác khi đang gõ. Giữ phần đã gõ và cho lưu thành ghi nhận riêng.
   const elsewhere = run.status === 'Reviewed' && !saving;
-  const typed = [...FIELDS.map(([k]) => ({ kind: k as string, value: clean(edits[k]) })), { kind: 'note', value: clean(note) }].filter((f) => f.value);
+  const typed = [...FIELDS.map(([k]) => ({ kind: k as string, value: clean(edits[k]?.value) })), { kind: 'note', value: clean(note) }].filter((f) => f.value);
   const review = async () => {
     setSaving(true);
     if (await saved(() => store.enqueue(order.id, 'extraction.review', { runId: run.id, workOrderId: order.id, fields }))) onClose();
@@ -152,7 +173,7 @@ export function ReviewDialog({ order, run, onClose }: { order: Order; run: Run; 
     for (const f of typed) {
       if (!(await saved(() => store.enqueue(order.id, 'note.add', { id: crypto.randomUUID(), workOrderId: order.id, kind: f.kind, text: f.value })))) return setSaving(false);
       // Bỏ phần đã lưu khỏi biểu mẫu để lần thử lại không ghi trùng.
-      if (f.kind === 'note') setNote(''); else setEdits((e) => ({ ...e, [f.kind]: '' }));
+      if (f.kind === 'note') setNote(''); else setEdits((e) => ({ ...e, [f.kind]: { value: '', source: 'none' } }));
     }
     onClose();
   };
@@ -175,7 +196,7 @@ export function ReviewDialog({ order, run, onClose }: { order: Order; run: Run; 
           {(wide || tab === 'form') && <section className="stack"><h3>Các trường</h3>
             {FIELDS.map(([k, d, label]) => {
               const s = run.draft?.[d];
-              return <div key={k} className="stack-s"><Field label={label}><input maxLength={800} value={v[k]} onChange={(e) => setEdits({ ...edits, [k]: e.target.value })} /></Field>
+              return <div key={k} className="stack-s"><Field label={label}><input maxLength={800} value={v[k]} onChange={(e) => setEdits({ ...edits, [k]: { value: e.target.value, source: edits[k]?.source ?? s?.source.kind ?? 'none' } })} /></Field>
                 <span className="small">{s ? <><span className="tag wait">Cần kiểm tra</span> Trích: “{s.source.excerpt}”</> : <span className="soft">Không đọc được từ nguồn. Nhập tay nếu cần.</span>}</span></div>;
             })}
             {!!run.draft?.suggestedMaterials.length && <div><strong>Vật tư được nhắc tới</strong><ul>{run.draft.suggestedMaterials.map((m, i) => <li key={i}>{m.description}</li>)}</ul><p className="small soft">Thêm ở mục Vật tư nếu thực sự dùng.</p></div>}

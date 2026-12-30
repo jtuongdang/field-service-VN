@@ -22,6 +22,36 @@ async function selectAudio(t: Page) {
   return dialog;
 }
 
+test('đóng hộp thoại trước khi nhận quyền micro dừng mọi track và không bắt đầu thu', async ({ browser }) => {
+  const office = (await login(browser, 'dieu.phoi')).page;
+  const title = 'Quyền micro đến muộn';
+  await assigned(office, title);
+  const { page } = await login(browser, 'ky.thuat1', true);
+  await openJob(page, title);
+  await started(page);
+  // Dùng luồng im lặng, không xin quyền truy cập micro thật.
+  const mic = await page.evaluateHandle(() => {
+    const context = new AudioContext();
+    const stream = context.createMediaStreamDestination().stream;
+    let grant!: () => void;
+    navigator.mediaDevices.getUserMedia = () => new Promise<MediaStream>((resolve) => { grant = () => resolve(stream); });
+    let starts = 0;
+    const start = MediaRecorder.prototype.start;
+    MediaRecorder.prototype.start = function (...args) { starts++; start.apply(this, args); };
+    return { grant: () => grant(), state: () => ({ starts, tracks: stream.getTracks().map((t) => t.readyState) }), close: () => context.close() };
+  });
+  await page.getByRole('button', { name: 'Nói', exact: true }).click();
+  const dialog = page.getByRole('dialog');
+  await dialog.getByRole('checkbox').check();
+  await dialog.getByText('Bắt đầu ghi').click();
+  await expect(dialog.getByText(/Đang chờ quyền/)).toBeVisible();
+  await dialog.getByText('Đóng').click();
+  await expect(dialog).toHaveCount(0);
+  await mic.evaluate((m) => m.grant());
+  await expect.poll(() => mic.evaluate((m) => m.state())).toEqual({ starts: 0, tracks: ['ended'] });
+  await mic.evaluate((m) => m.close());
+});
+
 test('bỏ chọn đồng ý trước khi lưu xóa bản nghe thử và không tạo đồng ý', async ({ browser }) => {
   const o = (await login(browser, 'dieu.phoi')).page;
   const title = 'Bỏ chọn đồng ý ghi âm';
@@ -152,6 +182,40 @@ test('rút đồng ý khi mất mạng ẩn ngay bản chép lời và gợi ý 
   await ctx.setOffline(false);
   await sync(t);
   expect(sql(`select source || '|' || text from field_evidence where work_order_id='${id}'`)).toBe('manual|Tự kiểm tra thấy rung');
+});
+
+test('máy khác rút đồng ý thì bỏ cả phần sửa gợi ý giọng nói, giữ ghi chú riêng và yêu cầu đối chiếu lại', async ({ browser }) => {
+  const office = (await login(browser, 'dieu.phoi')).page;
+  const title = 'Rút đồng ý khi đang sửa';
+  const { id } = await assigned(office, title);
+  const { page: a } = await login(browser, 'ky.thuat1', true);
+  await openJob(a, title);
+  await started(a);
+  const card = await suggested(a);
+  const { page: b } = await login(browser, 'ky.thuat1', true);
+  await openJob(b, title);
+  await card.click();
+  const dialog = a.getByRole('dialog');
+  const symptom = dialog.getByLabel('Triệu chứng');
+  await expect(symptom).not.toHaveValue('');
+  await symptom.fill((await symptom.inputValue()) + '.');
+  await dialog.getByLabel('Ghi chú thêm').fill('Đã kiểm tra tại chỗ');
+  await dialog.getByRole('checkbox').check();
+  b.once('dialog', (d) => void d.accept());
+  await b.getByRole('button', { name: 'Rút đồng ý' }).click();
+  await expect(b.getByText('bản ghi sẽ bị xóa')).toBeVisible();
+  await sync(b);
+  await expect(async () => {
+    await a.evaluate(() => window.dispatchEvent(new Event('online')));
+    await expect(symptom).toHaveValue('', { timeout: 1500 });
+  }).toPass({ timeout: 15_000 });
+  await expect(dialog.getByRole('checkbox')).not.toBeChecked();
+  await expect(dialog.getByLabel('Ghi chú thêm')).toHaveValue('Đã kiểm tra tại chỗ');
+  await dialog.getByRole('checkbox').check();
+  await dialog.getByRole('button', { name: 'Lưu vào phiếu' }).click();
+  await expect(dialog).toHaveCount(0);
+  await sync(a);
+  expect(sql(`select source || '|' || text from field_evidence where work_order_id='${id}'`)).toBe('manual|Đã kiểm tra tại chỗ');
 });
 
 test('gợi ý được duyệt ở máy khác thì phần đang gõ vẫn còn và lưu được', async ({ browser }) => {

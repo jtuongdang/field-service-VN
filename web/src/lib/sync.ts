@@ -2,7 +2,7 @@ import { liveQuery } from 'dexie';
 import { ApiError, call, me, OfflineError, post } from './api';
 import { sha256 } from './canonical';
 import { dbName, FieldDb, type OutboxItem } from './db';
-import { apply, blocked, project, TRANSITIONS } from './project';
+import { apply, blocked, hideWithdrawnVoice, project, TRANSITIONS } from './project';
 import type { Catalog, Identity, Order } from './types';
 
 interface PushResult { opId: string; status: string; code: string | null; message: string | null; detail: unknown; original: string | null }
@@ -12,7 +12,7 @@ export interface SyncState { phase: 'idle' | 'syncing' | 'offline' | 'login' | '
 
 const uid = () => crypto.randomUUID();
 const BATCH = 40;
-const BOOTSTRAP_VERSION = 3; // Làm mới cả các máy còn lưu phiếu cũ và đoạn trích đã hết hạn.
+const BOOTSTRAP_VERSION = 4; // Làm sạch cả phiếu đã bị gỡ nhưng còn mục cần xử lý trên máy cũ.
 
 /** Kho dữ liệu trên máy và bộ đồng bộ cho một tài khoản. */
 export class FieldStore {
@@ -190,12 +190,10 @@ export class FieldStore {
       const item = await this.db.outbox.where({ id }).first();
       if (!item || item.status !== 'attention') return;
       const fresh = item.kind === 'media' ? item.id : uid();
-      await this.db.outbox.update(item.seq!, { id: fresh, status: 'pending', error: null, attempts: 0 });
-      await this.rebase(item.workOrderId, item.id, fresh);
-      // Người dùng chọn dựa trên bản máy chủ kèm trong lỗi. Bản đó có thể mới hơn phiếu trên máy nếu lần tải về chưa xong.
       const seen = (item.error?.detail as { serverVersion?: unknown } | null)?.serverVersion;
-      const base = (await this.db.outbox.get(item.seq!))!.baseVersion;
-      if (typeof seen === 'number' && base !== null && base < seen) await this.db.outbox.update(item.seq!, { baseVersion: seen });
+      await this.db.outbox.update(item.seq!, { id: fresh, status: 'pending', error: null, attempts: 0,
+        acceptedVersion: typeof seen === 'number' ? seen : item.acceptedVersion });
+      await this.rebase(item.workOrderId, item.id, fresh);
     });
     void this.sync();
   }
@@ -208,7 +206,11 @@ export class FieldStore {
     const stop = blocked(items);
     let o = s?.order ?? null;
     for (const i of items) {
-      if (o && i.status === 'pending' && !stop.has(i.id)) i.baseVersion = FieldStore.baseFor(o, i.type, i.payload) ?? i.baseVersion;
+      if (o && i.status === 'pending' && !stop.has(i.id)) {
+        const base = FieldStore.baseFor(o, i.type, i.payload);
+        // Áp phiên bản vừa báo trước khi tính phiên bản của từng lệnh tiếp theo.
+        if (base !== null) i.baseVersion = Math.max(base, i.acceptedVersion ?? 0);
+      }
       if (o && !stop.has(i.id)) o = apply(o, i);
       await this.db.outbox.put(i);
     }
@@ -245,13 +247,15 @@ export class FieldStore {
       const m = await me();
       if (m.user.id !== this.who.userId || m.tenant.id !== this.who.tenantId) { this.set({ phase: 'login', message: 'Phiên hiện tại thuộc tài khoản khác. Dữ liệu chưa gửi vẫn được giữ.' }); return; }
       await this.ensureDevice();
+      // Mục đang gửi dở trước khi tắt ứng dụng: gửi lại cùng mã, máy chủ sẽ nhận ra nếu đã xử lý.
+      await this.db.outbox.where({ status: 'sending' }).modify({ status: 'pending' });
       // Bản cũ chưa lưu mã đồng ý của tệp đã tải. Lấy thông tin đó trước khi gửi lượt trích xuất còn chờ.
       if (withdrawing && await this.db.get('bootstrapVersion') !== BOOTSTRAP_VERSION && await this.db.get('cursor')) {
+        // Chỉ gửi lệnh rút và lệnh ghi nhận tương ứng trước khi tải lại, kể cả khi bootstrap gặp lỗi.
+        await this.pushAll(true);
         await this.pullAll();
         await this.repairQueuedWithdrawals();
       }
-      // Mục đang gửi dở trước khi tắt ứng dụng: gửi lại cùng mã, máy chủ sẽ nhận ra nếu đã xử lý.
-      await this.db.outbox.where({ status: 'sending' }).modify({ status: 'pending' });
       const retry = await this.pushAll();
       await this.pullAll();
       this.failures = retry ? this.failures + 1 : 0;
@@ -281,7 +285,7 @@ export class FieldStore {
     await this.db.set('deviceReady', true);
   }
 
-  private async pushAll(): Promise<boolean> {
+  private async pushAll(withdrawalsOnly = false): Promise<boolean> {
     const deviceId = await this.db.get<string>('deviceId');
     let retry = false;
     const skip = new Set<string>();
@@ -289,7 +293,11 @@ export class FieldStore {
       const all = (await this.db.outbox.orderBy('seq').toArray()).filter((i) => i.status !== 'applied');
       const stop = blocked(all);
       for (const i of all) if (i.after.some((a) => skip.has(a))) skip.add(i.id);
-      const ready = all.filter((i) => i.status === 'pending' && !stop.has(i.id) && !skip.has(i.id));
+      let ready = all.filter((i) => i.status === 'pending' && !stop.has(i.id) && !skip.has(i.id));
+      if (withdrawalsOnly) {
+        const required = new Set(ready.filter((i) => i.type === 'consent.withdraw').flatMap((i) => i.after));
+        ready = ready.filter((i) => i.type === 'consent.withdraw' || (i.type === 'consent.record' && required.has(i.id)));
+      }
       // Tệp tiếp theo có thể mất vài phút. Gửi trước lệnh rút nếu máy chủ đã nhận đồng ý.
       const open = new Set(all.map((i) => i.id));
       const withdrawal = ready.findIndex((i) => i.type === 'consent.withdraw' && i.after.every((dep) => !open.has(dep)));
@@ -389,19 +397,30 @@ export class FieldStore {
       const done = await outbox.filter((i) => i.status === 'applied' && i.appliedAt! <= requestedAt).toArray();
       await outbox.bulkDelete(done.map((i) => i.seq!));
       await files.bulkDelete(done.filter((i) => i.kind === 'media').map((i) => i.id));
-      await orders.bulkPut(r.workOrders.map((o) => ({ id: o.id, order: o, revoked: 0 as const })));
-      for (const order of r.workOrders) {
+      const withdrawals = done.filter((i) => i.type === 'consent.withdraw');
+      // Trang đầu có thể chưa chứa phiếu vừa rút. Lưu hiệu lực của lệnh trước khi bỏ nó khỏi hàng đợi.
+      const incoming = new Set(r.workOrders.map((o) => o.id));
+      for (const id of new Set(withdrawals.map((i) => i.workOrderId))) {
+        if (incoming.has(id)) continue;
+        const cached = await orders.get(id);
+        if (cached) await orders.update(id, { order: project(cached.order, withdrawals) });
+      }
+      const updated = r.workOrders.map((o) => project(o, withdrawals));
+      await orders.bulkPut(updated.map((order) => ({ id: order.id, order, revoked: 0 as const })));
+      for (const order of updated) {
         const withdrawn = order.consents.filter((c) => c.withdrawnAt).map((c) => c.id);
         if (withdrawn.length) await this.cancelAudio(order, await outbox.where({ workOrderId: order.id }).toArray(), new Set(withdrawn));
       }
       let gone = r.tombstones ?? [];
-      if (full) {
-        const visible = new Set(r.workOrders.map((o) => o.id));
-        gone = (await orders.toCollection().primaryKeys()).filter((id) => !visible.has(id));
-      }
+      if (full) gone = (await orders.toCollection().primaryKeys()).filter((id) => !incoming.has(id));
       for (const id of gone) {
-        if (await outbox.where({ workOrderId: id }).count()) await orders.update(id, { revoked: 1 });
-        else { await orders.delete(id); await files.where({ workOrderId: id }).delete(); }
+        if (await outbox.where({ workOrderId: id }).count()) {
+          const cached = await orders.get(id);
+          if (cached) {
+            const order = hideWithdrawnVoice(cached.order, true);
+            await orders.put({ id, order, revoked: 1 });
+          }
+        } else { await orders.delete(id); await files.where({ workOrderId: id }).delete(); }
       }
       if (r.catalog) await meta.put({ key: 'catalog', value: r.catalog });
       await meta.put({ key: 'cursor', value: r.cursor });

@@ -12,6 +12,7 @@ const json = (b: unknown, status = 200) => new Response(JSON.stringify(b), { sta
 class FakeServer {
   order: Order = order(); seen = new Map<string, any>(); applied: string[] = []; online = true; dropAck = 0; rejectMedia = false; media = new Map<string, string>(); revoked = false; pushes: any[] = [];
   bootstrapOrders: Order[] = [];
+  bootstrapUnavailable = false;
   fetch = async (url: string, init: RequestInit): Promise<Response> => {
     if (!this.online) throw new TypeError('offline');
     const path = url.replace('/api/v1', '');
@@ -31,6 +32,7 @@ class FakeServer {
     }
     if (path.endsWith('/content')) return new Response(null, { status: 204 });
     if (path.endsWith('/complete')) { this.media.set(path.split('/')[2]!, 'Ready'); return json({ status: 'Ready', rejectReason: null }); }
+    if (path.startsWith('/bootstrap') && this.bootstrapUnavailable) return json({}, 503);
     if (path.startsWith('/bootstrap')) return json({ cursor: 'c1', catalog: { materials: [] }, workOrders: this.revoked ? [] : [this.order, ...this.bootstrapOrders] });
     if (path.startsWith('/sync/pull')) return json({ cursor: 'c2', hasMore: false, catalog: null, workOrders: this.revoked ? [] : [this.order], tombstones: this.revoked ? [this.order.id] : [] });
     throw new Error(path);
@@ -210,9 +212,89 @@ describe('hàng đợi ngoại tuyến', () => {
     await settle();
     expect((await box()).map((i) => i.type)).toEqual(['capture.submit', 'consent.withdraw']);
 
+    await store.db.set('bootstrapVersion', 2);
+    server.bootstrapUnavailable = true;
     server.online = true;
     await settle();
     expect(server.applied).toEqual(['consent.withdraw']);
+    expect(store.state.phase).toBe('offline');
+    expect(await store.db.get('bootstrapVersion')).toBe(2);
+    expect((await box()).find((i) => i.type === 'capture.submit')?.status).toBe('pending');
+    server.bootstrapUnavailable = false;
+    await settle();
+    expect(server.applied).toEqual(['consent.withdraw']);
+    expect(await box()).toEqual([]);
+  });
+
+  it('nâng cấp khi bootstrap lỗi chỉ gửi đồng ý và lệnh rút phụ thuộc, không tải tệp lên', async () => {
+    server.online = false;
+    await store.db.set('bootstrapVersion', 2);
+    await start();
+    await store.recordAudio(id, new ArrayBuffer(8), { mime: 'audio/wav', subjectName: 'KT', noticeVersion: 'v1' });
+    const consentId = (await store.view(id))!.consents[0]!.id;
+    await store.enqueue(id, 'consent.withdraw', { workOrderId: id, consentId });
+    await settle();
+    server.bootstrapUnavailable = true;
+    server.online = true;
+    await settle();
+    expect(server.applied).toEqual(['consent.record', 'consent.withdraw']);
+    expect(server.media.size).toBe(0);
+    expect(await store.db.files.count()).toBe(0);
+    server.bootstrapUnavailable = false;
+    await settle();
+    expect(server.applied).toEqual(['consent.record', 'consent.withdraw', 'wo.start']);
+    expect(await box()).toEqual([]);
+  });
+
+  it.each(['tải toàn bộ', 'nhiều trang', 'gỡ từ máy khác'])('gỡ phiếu còn ghi chú, dọn dữ liệu ghi âm trong IndexedDB (%s)', async (mode) => {
+    const full = mode === 'tải toàn bộ';
+    server.online = false;
+    const at = new Date().toISOString();
+    const source = { kind: 'transcript', evidenceId: 'a', excerpt: 'máy rung' };
+    const cached = order({
+      consents: [{ id: 'c', purpose: 'audio', subjectName: 'KT', granted: true, noticeVersion: 'v1', recordedAt: at, withdrawnAt: null }],
+      attachments: [{ id: 'a', kind: 'audio', mime: 'audio/wav', size: 8, sha256: '', caption: null, inReport: false, consentId: 'c', status: 'Ready', rejectReason: null, capturedAt: at }],
+      runs: [{ id: 'r', captureId: 'k', workOrderId: id, audioAttachmentId: 'a', imageAttachmentId: null, manualText: null,
+        status: 'NeedsReview', provider: 'test', providerVersion: '1', isFixture: true, transcript: 'máy rung', ocrText: null, warnings: [], createdAt: at,
+        draft: { schemaVersion: 1, symptom: { value: 'rung', source }, assetSerial: null, errorCode: null, suggestedMaterials: [], needsReview: true } }],
+    });
+    await store.db.orders.put({ id, order: cached, revoked: 0 });
+    await note('giữ lại');
+    if (mode !== 'gỡ từ máy khác') {
+      const withdraw = await store.enqueue(id, 'consent.withdraw', { workOrderId: id, consentId: 'c' });
+      await settle();
+      await store.db.outbox.where({ id: withdraw }).modify({ status: 'applied', appliedAt: Date.now() });
+    }
+    if (mode === 'nhiều trang') {
+      await store.receive({ cursor: 'intermediate', catalog: null, workOrders: [], hasMore: true }, false, Date.now());
+      expect((await store.db.orders.get(id))?.order.runs[0]?.transcript).toBeNull();
+    }
+    await store.receive({ cursor: 'c2', catalog: null, workOrders: [], tombstones: full ? [] : [id] }, full, Date.now());
+    const stored = await store.db.orders.get(id);
+    expect(stored?.revoked).toBe(1);
+    if (mode === 'gỡ từ máy khác') expect(stored?.order.consents).toEqual([]);
+    else expect(stored?.order.consents[0]?.withdrawnAt).toBeTruthy();
+    expect(stored?.order.runs[0]).toMatchObject({ transcript: null, draft: null });
+    expect(JSON.stringify(stored)).not.toContain('máy rung');
+    expect((await box()).map((i) => i.payload.text)).toEqual(['giữ lại']);
+  });
+
+  it('gửi lại phiên bản mới cho cả chuỗi khi chưa tải được phiếu sau xung đột', async () => {
+    server.online = false;
+    const first = await start();
+    await store.enqueue(id, 'wo.wait', { workOrderId: id, kind: 'parts', reason: 'Thiếu vật tư' });
+    await settle();
+    server.order = { ...server.order, version: 5 };
+    await store.db.outbox.where({ id: first }).modify({ status: 'attention', error: {
+      status: 'conflict', code: 'version_conflict', message: 'x', detail: { serverVersion: 5, baseVersion: 2 },
+    } });
+    await store.resend(first);
+    await store.discard(await note('bỏ ghi chú trước khi kết nối lại'));
+    await store.enqueue(id, 'wo.resume', { workOrderId: id });
+    expect((await box()).map((i) => i.baseVersion)).toEqual([5, 6, 7]);
+    server.online = true;
+    await settle();
+    expect(server.applied).toEqual(['wo.start', 'wo.wait', 'wo.resume']);
     expect(await box()).toEqual([]);
   });
 
@@ -221,11 +303,13 @@ describe('hàng đợi ngoại tuyến', () => {
     await store.enqueue(id, 'checklist.set', { workOrderId: id, itemKey: 'dong-dien', state: 'ok', value: '15.5', note: null });
     const [item] = await box();
     expect(item!.baseVersion).toBe(0);
+    await store.enqueue(id, 'checklist.set', { workOrderId: id, itemKey: 'dong-dien', state: 'ok', value: '16', note: null });
     await store.db.outbox.update(item!.seq!, { status: 'attention', error: { status: 'conflict', code: 'version_conflict', message: 'x', detail: { serverVersion: 1, baseVersion: 0, server: {} } } });
     await store.resend(item!.id);
     const [again] = await box();
     expect(again!.id).not.toBe(item!.id);
     expect(again!.baseVersion).toBe(1);
+    expect((await box())[1]!.baseVersion).toBe(2);
   });
 
   it('trình duyệt chưa có AbortSignal.any vẫn gửi được bản ghi âm và các mục phía sau', async () => {
