@@ -126,12 +126,16 @@ const FIELDS = [['symptom', 'symptom', 'Triệu chứng'], ['errorCode', 'errorC
 
 export function ReviewDialog({ order, run, onClose }: { order: Order; run: Run; onClose: () => void }) {
   const { store } = useStore();
-  const [v, setV] = useState<Record<string, string>>(() => Object.fromEntries(FIELDS.map(([k, d]) => [k, run.draft?.[d]?.value ?? ''])));
+  // Chỉ lưu phần người dùng sửa. Khi đồng bộ xóa nguồn, các giá trị gợi ý cũ cũng biến mất.
+  const [edits, setEdits] = useState<Record<string, string>>({});
+  const v = Object.fromEntries(FIELDS.map(([k, d]) => [k, edits[k] ?? run.draft?.[d]?.value ?? '']));
   const [note, setNote] = useState('');
   const [ok, setOk] = useState(false);
   const [tab, setTab] = useState<'src' | 'form'>('form');
   const audio = order.attachments.find((a) => a.id === run.audioAttachmentId), image = order.attachments.find((a) => a.id === run.imageAttachmentId);
-  const audioUrl = useFileUrl(audio?.id ?? null, audio?.status === 'Ready'), imageUrl = useFileUrl(image?.id ?? null, image?.status === 'Ready');
+  const url = useFileUrl(audio?.id ?? null, audio?.status === 'Ready');
+  const audioUrl = audio?.status === 'Purged' ? null : url;
+  const imageUrl = useFileUrl(image?.id ?? null, image?.status === 'Ready');
   const fields = [...FIELDS.map(([k]) => ({ kind: k as string, value: clean(v[k]) })), { kind: 'note', value: clean(note) }].filter((f) => f.value).map((f) => ({ ...f, noteId: crypto.randomUUID() }));
   const wide = window.innerWidth >= 640;
   return (
@@ -151,7 +155,7 @@ export function ReviewDialog({ order, run, onClose }: { order: Order; run: Run; 
           {(wide || tab === 'form') && <section className="stack"><h3>Các trường</h3>
             {FIELDS.map(([k, d, label]) => {
               const s = run.draft?.[d];
-              return <div key={k} className="stack-s"><Field label={label}><input maxLength={800} value={v[k]} onChange={(e) => setV({ ...v, [k]: e.target.value })} /></Field>
+              return <div key={k} className="stack-s"><Field label={label}><input maxLength={800} value={v[k]} onChange={(e) => setEdits({ ...edits, [k]: e.target.value })} /></Field>
                 <span className="small">{s ? <><span className="tag wait">Cần kiểm tra</span> Trích: “{s.source.excerpt}”</> : <span className="soft">Không đọc được từ nguồn. Nhập tay nếu cần.</span>}</span></div>;
             })}
             {!!run.draft?.suggestedMaterials.length && <div><strong>Vật tư được nhắc tới</strong><ul>{run.draft.suggestedMaterials.map((m, i) => <li key={i}>{m.description}</li>)}</ul><p className="small soft">Thêm ở mục Vật tư nếu thực sự dùng.</p></div>}

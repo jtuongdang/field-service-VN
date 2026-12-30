@@ -49,14 +49,25 @@ public sealed class SyncService
 
     private static string Cursor(Guid tenant, long seq) => $"1.{tenant.ToString("N")[..8]}.{seq}";
 
+    private sealed class SyncOrder
+    {
+        public Guid Id { get; init; }
+        public bool Archived { get; init; }
+    }
+
+    private IQueryable<SyncOrder> SyncOrders(Actor actor)
+    {
+        var since = DateTimeOffset.UtcNow.AddDays(-7);
+        return _db.WorkOrders.Where(x => x.TenantId == actor.TenantId && (Can.SeeAll(actor.Role) || x.AssigneeUserId == actor.UserId))
+            .Select(x => new SyncOrder { Id = x.Id, Archived = WorkOrders.Terminal.Contains(x.Status) && x.UpdatedAt <= since });
+    }
+
     public async Task<object> Bootstrap(Actor a, Guid deviceId, CancellationToken ct)
     {
         await RequireDevice(a, deviceId);
         await using var tx = await _db.Database.BeginTransactionAsync(IsolationLevel.RepeatableRead, ct);
         var seq = await _db.Tenants.Where(x => x.Id == a.TenantId).Select(x => x.FeedSeq).SingleAsync(ct);
-        var since = DateTimeOffset.UtcNow.AddDays(-7);
-        var ids = await _db.WorkOrders.Where(x => x.TenantId == a.TenantId && (Can.SeeAll(a.Role) || x.AssigneeUserId == a.UserId)
-                && (!WorkOrders.Terminal.Contains(x.Status) || x.UpdatedAt > since)).Select(x => x.Id).ToListAsync(ct);
+        var ids = await SyncOrders(a).Where(x => !x.Archived).Select(x => x.Id).ToListAsync(ct);
         return new { cursor = Cursor(a.TenantId, seq), serverTime = DateTimeOffset.UtcNow, catalog = await Views.Catalog(_db, a, ct), workOrders = await Views.Orders(_db, a, ids, ct) };
     }
 
@@ -75,13 +86,17 @@ public sealed class SyncService
         if (more) rows.RemoveAt(page);
         var next = more ? rows[^1].Seq : tenant.FeedSeq;
         var changed = rows.Where(r => r.EntityType == "workOrder" && r.Kind == "upsert").Select(r => r.EntityId).Distinct().ToList();
-        var visible = await Views.Orders(_db, a, changed, ct);
+        // Xóa tệp theo hạn lưu cũng tạo sự kiện cập nhật. Phiếu đã quá hạn chỉ cần gỡ khỏi máy từng nhận nó.
+        var assigned = changed.Count == 0 ? new List<SyncOrder>() : await SyncOrders(a).Where(x => changed.Contains(x.Id)).ToListAsync(ct);
+        var current = assigned.Where(x => !x.Archived).Select(x => x.Id).ToList();
+        var archived = assigned.Where(x => x.Archived).Select(x => x.Id);
+        var visible = current.Count == 0 ? new List<object>() : await Views.Orders(_db, a, current, ct);
         // Thu hồi chỉ gửi cho đúng người bị thu hồi, và chỉ khi hiện tại họ không còn được giao phiếu đó.
         var revoked = rows.Where(r => r.Kind == "revoke" && r.AudienceUserId == a.UserId).Select(r => r.EntityId).Distinct().ToList();
         var still = Can.SeeAll(a.Role) ? revoked : await _db.WorkOrders.Where(x => x.TenantId == a.TenantId && revoked.Contains(x.Id) && x.AssigneeUserId == a.UserId).Select(x => x.Id).ToListAsync(ct);
         return new
         {
-            cursor = Cursor(a.TenantId, next), hasMore = more, serverTime = DateTimeOffset.UtcNow, workOrders = visible, tombstones = revoked.Except(still),
+            cursor = Cursor(a.TenantId, next), hasMore = more, serverTime = DateTimeOffset.UtcNow, workOrders = visible, tombstones = revoked.Except(still).Union(archived),
             catalog = rows.Any(r => r.EntityType == "catalog") ? await Views.Catalog(_db, a, ct) : null,
         };
     }

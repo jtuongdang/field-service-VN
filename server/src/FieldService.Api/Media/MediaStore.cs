@@ -1,6 +1,8 @@
 using System.Buffers.Binary;
 using System.Security.Cryptography;
+using System.Text.RegularExpressions;
 using FieldService.Api.Domain;
+using FieldService.Api.Intake;
 using FieldService.Api.Storage;
 using Microsoft.EntityFrameworkCore;
 
@@ -95,7 +97,7 @@ public sealed class MediaStore
 
     private static void RequireAudioAvailable(Attachment m, DateTimeOffset now)
     {
-        if (m.Kind == "audio" && m.PurgeAfter <= now)
+        if (m.Kind == "audio" && (m.Status == MediaStatus.Purged || m.PurgeAfter <= now))
             throw DomainException.Conflict("audio_unavailable", "Bản ghi âm đã hết hạn hoặc đã rút đồng ý.");
     }
 
@@ -136,7 +138,7 @@ public sealed class MediaStore
     {
         var m = await _u.Db.Attachments.AsNoTracking().SingleOrDefaultAsync(x => x.TenantId == a.TenantId && x.Id == id, ct) ?? throw DomainException.NotFound("Không tìm thấy tệp.");
         if (m.ByUserId != a.UserId) throw DomainException.Forbidden();
-        if (m.Status != MediaStatus.Purged) RequireAudioAvailable(m, DateTimeOffset.UtcNow);
+        RequireAudioAvailable(m, DateTimeOffset.UtcNow);
         if (m.Status != MediaStatus.Pending) return;
         Directory.CreateDirectory(Path.GetDirectoryName(PathOf(a.TenantId, id))!);
         var tmp = PathOf(a.TenantId, id, $".{Guid.NewGuid():N}.part");
@@ -216,7 +218,14 @@ public sealed class MediaStore
 
     public async Task<int> Purge(CancellationToken ct)
     {
-        var due = await _u.Db.Attachments.Where(x => x.PurgeAfter <= DateTimeOffset.UtcNow && x.Status != MediaStatus.Purged)
+        // Bản trước chỉ xóa Transcript. Dọn cả trích dẫn còn sót của các tệp đã xóa.
+        var legacy = from run in _u.Db.ExtractionRuns
+                     join cap in _u.Db.CaptureBundles on new { run.TenantId, Id = run.CaptureId } equals new { cap.TenantId, cap.Id }
+                     where cap.AudioAttachmentId != null && run.DraftJson != null
+                         && Regex.IsMatch(run.DraftJson, @"""kind""\s*:\s*""transcript""")
+                     select new { run.TenantId, cap.AudioAttachmentId };
+        var due = await _u.Db.Attachments.Where(x => x.PurgeAfter <= DateTimeOffset.UtcNow &&
+            (x.Status != MediaStatus.Purged || legacy.Any(r => r.TenantId == x.TenantId && r.AudioAttachmentId == x.Id)))
             .OrderBy(x => x.PurgeAfter).Take(100).Select(x => new { x.TenantId, x.Id }).ToListAsync(ct);
         var purged = 0;
         foreach (var group in due.GroupBy(x => x.TenantId))
@@ -225,8 +234,9 @@ public sealed class MediaStore
             var ids = group.Select(x => x.Id).ToArray();
             purged += await _u.Run(new Actor(tenant, Guid.Empty, Role.Owner, "worker"), async () =>
             {
-                var files = await _u.Db.Attachments.Where(x => x.TenantId == tenant && ids.Contains(x.Id) && x.PurgeAfter <= _u.Now && x.Status != MediaStatus.Purged).ToListAsync(ct);
-                foreach (var m in files)
+                var files = await _u.Db.Attachments.Where(x => x.TenantId == tenant && ids.Contains(x.Id) && x.PurgeAfter <= _u.Now).ToListAsync(ct);
+                var pending = files.Where(x => x.Status != MediaStatus.Purged).ToList();
+                foreach (var m in pending)
                 {
                     File.Delete(PathOf(tenant, m.Id));
                     File.Delete(PathOf(tenant, m.Id, ".upload"));
@@ -236,8 +246,12 @@ public sealed class MediaStore
                 var removed = files.Select(x => (Guid?)x.Id).ToArray();
                 var runs = await _u.Db.ExtractionRuns.Where(r => r.TenantId == tenant
                     && _u.Db.CaptureBundles.Any(c => c.TenantId == r.TenantId && c.Id == r.CaptureId && removed.Contains(c.AudioAttachmentId))).ToListAsync(ct);
-                foreach (var run in runs) run.Transcript = null;
-                return files.Count;
+                foreach (var run in runs)
+                {
+                    Captures.RemoveAudioEvidence(run);
+                    _u.Touch(run.WorkOrderId);
+                }
+                return pending.Count;
             }, ct);
         }
         return purged;

@@ -12,7 +12,7 @@ export interface SyncState { phase: 'idle' | 'syncing' | 'offline' | 'login' | '
 
 const uid = () => crypto.randomUUID();
 const BATCH = 40;
-const BOOTSTRAP_VERSION = 2; // Tải lại một lần cho máy từng chỉ nhận tối đa 200 phiếu.
+const BOOTSTRAP_VERSION = 3; // Làm mới cả các máy còn lưu phiếu cũ và đoạn trích đã hết hạn.
 
 /** Kho dữ liệu trên máy và bộ đồng bộ cho một tài khoản. */
 export class FieldStore {
@@ -286,6 +286,10 @@ export class FieldStore {
       const stop = blocked(all);
       for (const i of all) if (i.after.some((a) => skip.has(a))) skip.add(i.id);
       const ready = all.filter((i) => i.status === 'pending' && !stop.has(i.id) && !skip.has(i.id));
+      // Tệp tiếp theo có thể mất vài phút. Gửi trước lệnh rút nếu máy chủ đã nhận đồng ý.
+      const open = new Set(all.map((i) => i.id));
+      const withdrawal = ready.findIndex((i) => i.type === 'consent.withdraw' && i.after.every((dep) => !open.has(dep)));
+      if (withdrawal > 0) ready.unshift(...ready.splice(withdrawal, 1));
       const first = ready[0];
       if (!first) return retry;
       if (first.kind === 'media') {
@@ -301,7 +305,6 @@ export class FieldStore {
       });
       if (!batch.length) continue;
       const media = new Set(all.filter((i) => i.kind === 'media').map((i) => i.id));
-      const open = new Set(all.map((i) => i.id));
       const { results } = await post<{ results: PushResult[] }>('/sync/push', {
         deviceId,
         ops: batch.map((i) => ({ opId: i.id, entityId: i.workOrderId, baseVersion: i.baseVersion, type: i.type, capturedAt: i.capturedAt, dependsOn: i.after.filter((a) => open.has(a) && !media.has(a)), payload: i.payload })),
@@ -325,22 +328,33 @@ export class FieldStore {
     const fail = (code: string, message: string) => this.db.outbox.update(i.seq!, { status: 'attention', error: { status: 'invalid', code, message, detail: null } });
     if (!file) { await fail('file_missing', 'Không còn tệp trên máy.'); return true; }
     if (!(await this.db.outbox.update(i.seq!, { status: 'sending', attempts: i.attempts + 1 }))) return true;
+    // Theo dõi giao dịch rút đồng ý kể cả khi một tab khác đang giữ khóa đồng bộ.
+    const upload = new AbortController();
+    const watch = i.payload.kind === 'audio'
+      ? liveQuery(() => this.db.outbox.get(i.seq!)).subscribe((item) => {
+          if (!item) upload.abort();
+        })
+      : undefined;
+    const signal = watch ? upload.signal : undefined;
     try {
-      let r = await post<{ status: string; rejectReason: string | null }>('/media/init', i.payload);
+      let r = await call<{ status: string; rejectReason: string | null }>('POST', '/media/init', i.payload, 30_000, signal);
       if (r.status === 'Pending') {
         if (!(await this.db.outbox.get(i.seq!))) return true;
-        await call('PUT', `/media/${i.id}/content`, file.data, 120_000);
+        await call('PUT', `/media/${i.id}/content`, file.data, 120_000, signal);
         if (!(await this.db.outbox.get(i.seq!))) return true;
-        r = await post(`/media/${i.id}/complete`);
+        r = await call('POST', `/media/${i.id}/complete`, {}, 30_000, signal);
       }
       if (r.status === 'Ready' || r.status === 'Purged') await this.db.outbox.update(i.seq!, { status: 'applied', appliedAt: Date.now(), error: null });
       else await fail('media_rejected', r.rejectReason ?? 'Máy chủ không nhận tệp này.');
       return true;
     } catch (e) {
+      if (signal?.aborted) return true;
       if (!(e instanceof ApiError) || e.status === 401) { await this.db.outbox.update(i.seq!, { status: 'pending' }); throw e; }
       if (e.code === 'checksum' || e.status === 429 || e.status >= 500) { await this.db.outbox.update(i.seq!, { status: 'pending' }); return false; }
       await fail(e.code, e.message);
       return true;
+    } finally {
+      watch?.unsubscribe();
     }
   }
 

@@ -21,6 +21,34 @@ public sealed class Captures
     private AppDb Db => _u.Db;
     private Actor A => _u.Actor;
 
+    /// <summary>Xóa phần dự thảo lấy từ giọng nói, giữ nguồn khác và giá trị cuối đã duyệt.</summary>
+    internal static void RemoveAudioEvidence(ExtractionRun run)
+    {
+        run.Transcript = null;
+        if (run.DraftJson == null) return;
+        var draft = JsonNode.Parse(run.DraftJson)!.AsObject();
+        static bool FromAudio(JsonNode? field) => field?["source"]?["kind"]?.GetValue<string>() == "transcript";
+
+        var fields = new[] { "symptom", "assetSerial", "errorCode" };
+        var removed = fields.Where(key => FromAudio(draft[key])).ToHashSet();
+        foreach (var key in removed) draft[key] = null;
+        var materials = draft["suggestedMaterials"]!.AsArray();
+        for (var i = materials.Count - 1; i >= 0; i--)
+            if (FromAudio(materials[i])) materials.RemoveAt(i);
+
+        var hasSuggestions = materials.Count > 0 || fields.Any(key => draft[key] != null);
+        run.DraftJson = hasSuggestions ? draft.ToJsonString() : null;
+        if (!hasSuggestions && run.Status == RunStatus.NeedsReview) run.Status = RunStatus.NeedsManual;
+        if (run.ReviewJson == null) return;
+        var review = JsonNode.Parse(run.ReviewJson)!.AsArray();
+        foreach (var entry in review)
+        {
+            var kind = entry!["kind"]!.GetValue<string>();
+            if (removed.Contains(kind == "serial" ? "assetSerial" : kind)) entry["suggested"] = null;
+        }
+        run.ReviewJson = review.ToJsonString();
+    }
+
     public async Task<ExtractionRun> Submit(CaptureSubmit c, DateTimeOffset at)
     {
         var wo = await _orders.Load(c.WorkOrderId);
@@ -121,15 +149,13 @@ public sealed class ExtractionProcessor
         await _u.Run(new Actor(run.TenantId, Guid.Empty, Role.Owner, "worker"), async () =>
         {
             var row = await _db.ExtractionRuns.SingleAsync(x => x.TenantId == run.TenantId && x.Id == run.Id, ct);
+            row.Status = status; row.Transcript = transcript; row.OcrText = ocr; row.DraftJson = draftJson; row.IsFixture = fixture;
             if (audioSource is Guid id && !await _db.Attachments.AnyAsync(x => x.TenantId == run.TenantId && x.Id == id
                 && x.Status == MediaStatus.Ready && (x.PurgeAfter == null || x.PurgeAfter > _u.Now), ct))
             {
-                transcript = null;
-                draftJson = null;
-                status = RunStatus.NeedsManual;
+                Captures.RemoveAudioEvidence(row);
                 warnings.Add("Bản ghi âm đã hết hạn hoặc đã rút đồng ý. Hãy nhập tay từ các nguồn còn lại.");
             }
-            row.Status = status; row.Transcript = transcript; row.OcrText = ocr; row.DraftJson = draftJson; row.IsFixture = fixture;
             row.WarningsJson = JsonSerializer.Serialize(warnings, Json.Web); row.FinishedAt = _u.Now; row.Provider = _draft.Name; row.ProviderVersion = _draft.Version;
             _u.Audit("extraction.finish", "extraction", row.Id, row.WorkOrderId, new { row.Status, row.Provider, row.ProviderVersion, row.IsFixture });
             _u.Touch(row.WorkOrderId);

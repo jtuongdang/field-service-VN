@@ -1,4 +1,4 @@
-import { expect, test, type Page } from '@playwright/test';
+import { expect, test, type Page, type Route } from '@playwright/test';
 import { assigned, login, openJob, photo, sql, started, sync } from './helpers';
 
 async function selectAudio(t: Page) {
@@ -67,5 +67,53 @@ test('rút đồng ý ngoại tuyến rồi mở lại không tải âm thanh ho
 
   expect(sql(`select count(*) from consents where work_order_id='${id}' and withdrawn_at is not null`)).toBe('1');
   expect(sql(`select kind from attachments where work_order_id='${id}'`)).toBe('nameplate');
+  expect(sql(`select count(*) from capture_bundles where work_order_id='${id}' and audio_attachment_id is not null`)).toBe('0');
+});
+
+test('rút đồng ý hủy PUT đang chờ và máy chủ từ chối dữ liệu đến muộn', async ({ browser }) => {
+  const office = (await login(browser, 'dieu.phoi')).page;
+  const title = 'Rút đồng ý trong lúc tải';
+  const { id } = await assigned(office, title);
+  const { page, ctx } = await login(browser, 'ky.thuat1', true);
+  await openJob(page, title);
+  await started(page);
+  await page.evaluate(() => {
+    const original = window.fetch;
+    window.fetch = (input, init) => {
+      if (init?.method === 'PUT' && String(input).endsWith('/content')) {
+        init.signal?.addEventListener('abort', () => { document.body.dataset.uploadAborted = 'yes'; });
+      }
+      return original(input, init);
+    };
+  });
+  let hold!: (route: Route) => void;
+  const upload = new Promise<Route>((resolve) => { hold = resolve; });
+  await ctx.route('**/api/v1/media/*/content', hold, { times: 1 });
+  const sequence: string[] = [];
+  page.on('request', (request) => {
+    if (request.url().endsWith('/media/init')) sequence.push(request.postDataJSON().kind);
+    if (request.url().endsWith('/sync/push') && request.postDataJSON().ops.some((op: { type: string }) => op.type === 'consent.withdraw')) {
+      sequence.push('withdraw');
+    }
+  });
+  await selectAudio(page);
+  await page.getByRole('button', { name: 'Lưu bản ghi' }).click();
+  const route = await upload;
+  try {
+    await photo(page);
+    page.once('dialog', (dialog) => void dialog.accept());
+    await page.getByRole('button', { name: 'Rút đồng ý' }).click();
+    await expect(page.locator('body')).toHaveAttribute('data-upload-aborted', 'yes', { timeout: 3000 });
+    await expect.poll(() => sql(`select count(*) from consents where work_order_id='${id}' and withdrawn_at is not null`)).toBe('1');
+    // Mô phỏng phần dữ liệu đã rời trình duyệt trước khi yêu cầu bị hủy.
+    const late = await route.fetch();
+    expect(late.status()).toBe(409);
+    expect((await late.json()).code).toBe('audio_unavailable');
+  } finally {
+    await route.abort();
+  }
+  await sync(page);
+  expect(sequence).toEqual(['audio', 'withdraw', 'nameplate']);
+  expect(sql(`select kind from attachments where work_order_id='${id}' and status='Ready'`)).toBe('nameplate');
   expect(sql(`select count(*) from capture_bundles where work_order_id='${id}' and audio_attachment_id is not null`)).toBe('0');
 });

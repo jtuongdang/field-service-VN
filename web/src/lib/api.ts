@@ -11,11 +11,12 @@ const IDENTITY = 'fsvn.identity';
 /** Thời gian được mở dữ liệu đã tải khi mất mạng, tính từ lần xác thực gần nhất. */
 export const OFFLINE_WINDOW_MS = 16 * 3600_000;
 
-export async function call<T>(method: string, path: string, body?: unknown, timeout = 30_000): Promise<T> {
+export async function call<T>(method: string, path: string, body?: unknown, timeout = 30_000, cancel?: AbortSignal): Promise<T> {
   let r: Response;
+  const deadline = AbortSignal.timeout(timeout);
   try {
     r = await fetch('/api/v1' + path, {
-      method, credentials: 'same-origin', cache: 'no-store', signal: AbortSignal.timeout(timeout),
+      method, credentials: 'same-origin', cache: 'no-store', signal: cancel ? AbortSignal.any([cancel, deadline]) : deadline,
       headers: { ...(csrf ? { 'X-CSRF-Token': csrf } : {}), ...(body instanceof ArrayBuffer ? { 'Content-Type': 'application/octet-stream' } : body !== undefined ? { 'Content-Type': 'application/json' } : {}) },
       body: body === undefined ? undefined : body instanceof ArrayBuffer ? body : JSON.stringify(body),
     });
