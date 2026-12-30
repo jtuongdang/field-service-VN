@@ -42,7 +42,8 @@ dialog { border: 0; padding: 0; color: var(--ink); background: var(--card); bord
 dialog.large { width: min(1180px, calc(100vw - 32px)); height: calc(100dvh - 32px); }
 dialog[open] { display: flex; flex-direction: column; } dialog::backdrop { background: rgb(12 24 34 / .55); }
 .dlg-head { display: flex; align-items: center; gap: 12px; padding: 12px 16px; border-bottom: 1px solid var(--line); } .dlg-head h2 { flex: 1; min-width: 0; }
-.dlg-body { padding: 16px; overflow: auto; flex: 1; align-content: start; } .dlg-foot { padding: 12px 16px; border-top: 1px solid var(--line); display: flex; gap: 8px; justify-content: flex-end; flex-wrap: wrap; }
+/* Hàng cao theo nội dung để bảng cuộn ngang không bị ép khi hộp thoại hết chỗ. */
+.dlg-body { padding: 16px; overflow: auto; flex: 1; align-content: start; grid-auto-rows: max-content; } .dlg-foot { padding: 12px 16px; border-top: 1px solid var(--line); display: flex; gap: 8px; justify-content: flex-end; flex-wrap: wrap; }
 
 .login { min-height: 100dvh; display: grid; place-items: center; padding: 24px; } .login form { width: min(380px, 100%); display: grid; gap: 16px; }
 .toasts { position: fixed; left: 0; right: 0; bottom: calc(76px + env(safe-area-inset-bottom)); display: grid; gap: 8px; justify-items: center; pointer-events: none; z-index: 20; }
