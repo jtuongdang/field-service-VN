@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # Khởi động PostgreSQL riêng của dự án và API (phục vụ luôn giao diện đã build) trên loopback.
-# Tùy chọn: --no-build bỏ qua build; --ai-fixture dùng dữ liệu mẫu cho giọng nói/tem; --ollama dùng model cục bộ.
+# Tùy chọn: --no-build bỏ qua build; --ai-fixture dùng dữ liệu mẫu cho giọng nói/tem; --ollama dùng model cục bộ;
+# --whisper chuyển giọng nói thành chữ qua whisper-server đang chạy trên máy (mặc định http://127.0.0.1:8080, đổi bằng Ai__WhisperUrl).
 . "$(dirname "$0")/lib.sh"
-build=1; speech=none; draft=rules
-for a in "$@"; do case "$a" in --no-build) build=0;; --ai-fixture) speech=fixture;; --ollama) draft=ollama;; *) die "Không hiểu tùy chọn $a";; esac; done
+build=1; speech=none; ocr=none; draft=rules; whisper="${Ai__WhisperUrl:-http://127.0.0.1:8080}"
+for a in "$@"; do case "$a" in --no-build) build=0;; --ai-fixture) speech=fixture; ocr=fixture;; --whisper) speech=whisper;; --ollama) draft=ollama;; *) die "Không hiểu tùy chọn $a";; esac; done
 for m in "$RUNS"/*-dev/manifest; do
   [ -f "$m" ] || continue
   while IFS='|' read -r name pid at port _; do
@@ -29,7 +30,7 @@ export PGPASSWORD="$(cat "$LOCAL/db-password")"
 "$bin/psql" -h 127.0.0.1 -p "$pgport" -U fsvn -d postgres -Atc "select 1 from pg_database where datname='fsvn_dev'" | grep -q 1 || "$bin/createdb" -h 127.0.0.1 -p "$pgport" -U fsvn fsvn_dev
 export ConnectionStrings__Main="Host=127.0.0.1;Port=$pgport;Database=fsvn_dev;Username=fsvn;Password=$PGPASSWORD"
 unset PGPASSWORD
-export ASPNETCORE_ENVIRONMENT=Development Storage__Home="$LOCAL" Web__Root="$ROOT/web/dist" Ai__Speech="$speech" Ai__Ocr="$speech" Ai__Draft="$draft"
+export ASPNETCORE_ENVIRONMENT=Development Storage__Home="$LOCAL" Web__Root="$ROOT/web/dist" Ai__Speech="$speech" Ai__Ocr="$ocr" Ai__Draft="$draft" Ai__WhisperUrl="$whisper"
 cd "$LOCAL/app"
 FSVN_DEMO_PASSWORD="$(cat "$LOCAL/demo-password")" dotnet FieldService.Api.dll seed
 port="$(free_port 5187)"
@@ -42,5 +43,9 @@ trap - ERR
 echo "$run" > "$ROOT/.runtime/current-dev"
 echo "$port" > "$ROOT/.runtime/current-port"
 say "Sẵn sàng: http://localhost:$port"
+if [ "$speech" = whisper ]; then
+  curl -fsS -o /dev/null -m 3 "$whisper/health" 2>/dev/null || say "Chưa thấy whisper-server sẵn sàng ở $whisper. Ghi âm vẫn lưu được, phần chữ phải nhập tay."
+  command -v ffmpeg >/dev/null 2>&1 || say "Chưa có ffmpeg nên chưa đọc được tệp ghi âm. Cài ffmpeg hoặc đặt Ai__Ffmpeg."
+fi
 say "Tài khoản demo: dieu.phoi, ky.thuat1, ky.thuat2, giam.sat, ke.toan, chu.doi, b.dieu.phoi, b.ky.thuat"
 say "Mật khẩu demo nằm trong tệp .local/demo-password (chỉ có trên máy này)."

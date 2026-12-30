@@ -184,9 +184,14 @@ public sealed class ExtractionProcessor
             {
                 audioSource = aid;
                 var r = await _speech.Transcribe(audio, ct);
-                transcript = r.Text; fixture |= _speech.IsFixture && r.Text != null;
+                fixture |= _speech.IsFixture && r.Text != null;
                 if (r.Warning != null) warnings.Add(r.Warning);
-                if (r.Text != null) evidence.Add(new Evidence("transcript", aid, r.Text));
+                if (r.Text != null)
+                {
+                    (transcript, var changes) = SpokenCodes.Normalize(r.Text);
+                    warnings.AddRange(changes.Distinct().Take(5).Select(c => $"Đã hiểu “{c.Heard}” là mã {c.Code}. Nghe lại để chắc."));
+                    evidence.Add(new Evidence("transcript", aid, transcript));
+                }
             }
             if (cap.ImageAttachmentId is Guid iid && await Input(run.TenantId, iid, ct) is MediaInput image)
             {

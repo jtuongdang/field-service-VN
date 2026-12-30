@@ -40,9 +40,15 @@ b.Services.AddSingleton(new MediaOptions { Root = Path.Combine(home, "media"), A
 b.Services.AddSingleton<PdfRenderer>();
 b.Services.AddSingleton<IInvoiceGateway, SimulatedInvoiceGateway>();
 foreach (var t in new[] { typeof(Unit), typeof(WorkOrders), typeof(Quotes), typeof(Acceptance), typeof(Billing), typeof(Captures), typeof(ExtractionProcessor), typeof(MediaStore), typeof(SyncService), typeof(PaperBuilder) }) b.Services.AddScoped(t);
-b.Services.AddSingleton<ITranscriber>(_ => cfg["Ai:Speech"] == "fixture" ? new FixtureTranscriber() : new NoTranscriber());
+b.Services.AddSingleton<IAudioConverter>(_ => new FfmpegConverter(cfg["Ai:Ffmpeg"]));
+b.Services.AddSingleton<ITranscriber>(s => cfg["Ai:Speech"] switch
+{
+    "fixture" => new FixtureTranscriber(),
+    "whisper" => new WhisperTranscriber(LocalModel.Client(), cfg["Ai:WhisperUrl"] ?? "http://127.0.0.1:8080", s.GetRequiredService<IAudioConverter>()),
+    _ => new NoTranscriber(),
+});
 b.Services.AddSingleton<IImageExtractor>(_ => cfg["Ai:Ocr"] == "fixture" ? new FixtureImageExtractor() : new NoImageExtractor());
-b.Services.AddSingleton<IDraftExtractor>(_ => cfg["Ai:Draft"] == "ollama" ? new OllamaDraftExtractor(new HttpClient(), cfg["Ai:OllamaUrl"] ?? "http://127.0.0.1:11434", cfg["Ai:OllamaModel"] ?? "qwen2.5:1.5b") : new RuleDraftExtractor());
+b.Services.AddSingleton<IDraftExtractor>(_ => cfg["Ai:Draft"] == "ollama" ? new OllamaDraftExtractor(LocalModel.Client(), cfg["Ai:OllamaUrl"] ?? "http://127.0.0.1:11434", cfg["Ai:OllamaModel"] ?? "qwen2.5:1.5b") : new RuleDraftExtractor());
 if (cfg.GetValue("Worker:Enabled", true) && command == null) b.Services.AddHostedService<Worker>();
 
 var app = b.Build();

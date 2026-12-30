@@ -45,11 +45,13 @@ public sealed class FixtureImageExtractor : IImageExtractor
 public sealed class RuleDraftExtractor : IDraftExtractor
 {
     private static readonly TimeSpan T = TimeSpan.FromMilliseconds(200);
-    private static readonly Regex Code = new(@"(?<![\p{L}\d])([A-Z]{1,2}\d{1,3})(?![\p{L}\d?])", RegexOptions.None, T);
+    // Bỏ mã thiết bị như HVAC-F01 và môi chất như R32.
+    private static readonly Regex Code = new(@"(?<![\p{L}\d-])(?!R\d{2,3}(?!\d))([A-Z]{1,2}\d{1,3})(?![\p{L}\d?])", RegexOptions.None, T);
+    private static readonly Regex CodeLead = new(SpokenCodes.Lead + "$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, T);
     private static readonly Regex Serial = new(@"(?:S/N|Serial|Số máy)[:\s]*([A-Z0-9?\-]{5,24})", RegexOptions.IgnoreCase, T);
     private static readonly Regex Symptom = new(@"[^,.;\n]*(?:rung|ồn|kêu|chảy nước|rò|không lạnh|kém lạnh|đóng tuyết|nóng|cháy|mùi|không chạy|dừng|báo lỗi|báo)[^,.;\n]*", RegexOptions.IgnoreCase, T);
     private static readonly Regex Material = new(@"(?:thay|cần|bổ sung)\s+([^,.;\n]{3,120})", RegexOptions.IgnoreCase, T);
-    public string Name => "rules"; public string Version => "1"; public bool IsFixture => false;
+    public string Name => "rules"; public string Version => "2"; public bool IsFixture => false;
 
     public Task<JsonNode?> Draft(IReadOnlyList<Evidence> evidence, CancellationToken ct)
     {
@@ -62,7 +64,8 @@ public sealed class RuleDraftExtractor : IDraftExtractor
         var spoken = evidence.Where(e => e.Kind != "imageOcr").ToList();
         var symptom = spoken.Select(e => (E: e, Hits: Symptom.Matches(e.Text).Select(m => m.Value.Trim()).Where(s => s.Length > 2).ToList())).Where(x => x.Hits.Count > 0)
             .Select(x => (x.E, string.Join(", ", x.Hits.Distinct()), x.Hits[0]));
-        var code = spoken.SelectMany(e => Code.Matches(e.Text).Select(m => (e, m.Groups[1].Value, m.Value)));
+        // Có nhiều mã trong câu thì ưu tiên mã đứng sau "báo", "lỗi": "phòng B12 báo E3" là E3.
+        var code = spoken.SelectMany(e => Code.Matches(e.Text).Select(m => (e, m.Groups[1].Value, m.Value, Led: CodeLead.IsMatch(e.Text[..m.Index])))).OrderByDescending(x => x.Led).Select(x => (x.e, x.Item2, x.Item3));
         // Serial có ký tự mờ thì để trống.
         var serial = evidence.SelectMany(e => Serial.Matches(e.Text).Where(m => !m.Groups[1].Value.Contains('?')).Select(m => (e, m.Groups[1].Value, m.Value)));
         var materials = spoken.SelectMany(e => Material.Matches(e.Text).Select(m => (JsonNode)new JsonObject { ["description"] = Cut(m.Groups[1].Value.Trim(), 240), ["source"] = Source(e, m.Value) })).Take(20).ToArray();
@@ -81,9 +84,7 @@ public sealed class OllamaDraftExtractor : IDraftExtractor
     private readonly string _model;
     public OllamaDraftExtractor(HttpClient http, string baseUrl, string model)
     {
-        var u = new Uri(baseUrl);
-        if (!(u.Host == "localhost" || (IPAddress.TryParse(u.Host, out var ip) && IPAddress.IsLoopback(ip)))) throw new InvalidOperationException("Model cục bộ phải dùng địa chỉ loopback.");
-        _http = http; _http.BaseAddress = u; _http.Timeout = TimeSpan.FromSeconds(60); _model = model;
+        _http = http; _http.BaseAddress = LocalModel.Address(baseUrl); _http.Timeout = TimeSpan.FromSeconds(60); _model = model;
     }
     public string Name => "ollama"; public string Version => _model; public bool IsFixture => false;
 

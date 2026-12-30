@@ -40,6 +40,7 @@ Chưa đọc sâu trong phiên này: Luật 108/2025/QH15, Thông tư 91/2026/TT
 | Micro, máy ảnh | [MDN getUserMedia](https://developer.mozilla.org/en-US/docs/Web/API/MediaDevices/getUserMedia) | Chỉ có trên HTTPS hoặc localhost. Chrome tự động hóa trên máy này treo khi xin micro | Hiện trạng thái chờ, có chọn tệp và nhập tay |
 | Số trang khi in | [Chrome 131 margin boxes](https://developer.chrome.com/blog/print-margins) | "Trang x/y" đúng trên PDF 4 trang | In bằng Chrome cài sẵn. Cờ `scriptEnabled=false` làm hỏng lệnh in, đã bỏ |
 | Kiểm JSON Schema | [JsonSchema.Net trên NuGet](https://www.nuget.org/packages/JsonSchema.Net) | Bản mới kèm điều khoản phí bảo trì | Viết bộ kiểm nhỏ, gặp từ khóa lạ thì báo lỗi. Đối chiếu bằng Ajv ở frontend |
+| Chuyển giọng nói thành chữ | [whisper.cpp server](https://github.com/ggml-org/whisper.cpp/tree/master/examples/server), README và `server.cpp` nhánh master, đọc ngày 30/12/2026 | `POST /inference` nhận `file`, `language`, `prompt`, `response_format`; trả `{"text"}`, mỗi đoạn kết thúc bằng xuống dòng; xử lý từng yêu cầu một; ngôn ngữ mặc định là tiếng Anh. Bản ghi webm từ Chrome 159 đổi được sang WAV 16 kHz một kênh | Luôn gửi `language=vi`. Tự đổi WAV bằng ffmpeg, không dùng `--convert`. Chỉ nhận địa chỉ loopback. Chưa chạy với model thật |
 | Mở Word trên trình đọc của Apple | Thử trực tiếp | Đường dẫn tuyệt đối trong `_rels/.rels` bị từ chối | Chuẩn hóa sang tương đối |
 
 ## Bộ gợi ý điền phiếu
@@ -51,4 +52,6 @@ Mười câu tổng hợp trong `contracts/draft-eval-cases.json`, chạy bằng
 | Luật cố định (mặc định) | 10/10 | 10/10 | 10/10 | 60 ms |
 | qwen2.5:1.5b qua Ollama trên máy | 5/10 | 9/10 | 1/10 | 1.236 ms |
 
-Luật và câu thử do cùng một người viết nên con số của bộ luật chỉ cho thấy luồng chạy đúng, không phải độ chính xác ngoài thực tế. Model nhỏ này chưa dùng được; giá trị thiếu nguồn đã bị loại như thiết kế. Chưa có bộ chuyển giọng nói hay đọc tem thật.
+Luật và câu thử do cùng một người viết nên con số của bộ luật chỉ cho thấy luồng chạy đúng, không phải độ chính xác ngoài thực tế. Model nhỏ này chưa dùng được; giá trị thiếu nguồn đã bị loại như thiết kế. Chưa đo với giọng nói hay tem thật.
+
+Mã lỗi đọc thành lời ("báo e ba", "lỗi hát mười một") được đưa về dạng viết (E3, H11) trước khi dò, chỉ khi đứng ngay sau "lỗi", "mã", "báo", "hiện", "nháy". Người duyệt thấy rõ chỗ đã đổi. Bộ luật phiên bản 2 bỏ qua mã thiết bị (HVAC-F01) và môi chất (R32), ưu tiên mã đứng sau các từ trên. Danh sách cách đọc là do người viết phần mềm soạn, cần bổ sung theo giọng thợ thật.

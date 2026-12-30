@@ -10,7 +10,7 @@ scripts/dev-up
 
 Lần đầu trên máy mới, lệnh này tải PostgreSQL riêng cho dự án (Mac Apple Silicon) và cài gói npm. Mở <http://localhost:5187>. Cần .NET SDK 10.0.404, Node 24, Google Chrome. Hệ khác: cài PostgreSQL 16 trở lên hoặc đặt `FSVN_PG_BIN`.
 
-- `--ai-fixture`: bật dữ liệu mẫu có nhãn cho giọng nói và tem. `--ollama`: dùng model trên máy. `--no-build`: bỏ qua build.
+- `--ai-fixture`: bật dữ liệu mẫu có nhãn cho giọng nói và tem. `--whisper`: chuyển giọng nói thành chữ qua `whisper-server` đang chạy ở `127.0.0.1:8080` (cần `ffmpeg`). `--ollama`: dùng model trên máy. `--no-build`: bỏ qua build.
 - Tài khoản: `dieu.phoi`, `ky.thuat1`, `ky.thuat2`, `giam.sat`, `ke.toan`, `chu.doi`; doanh nghiệp thứ hai: `b.dieu.phoi`, `b.ky.thuat`.
 - Mật khẩu demo sinh ngẫu nhiên trên từng máy, nằm trong `.local/demo-password`. Muốn đổi: dừng bản dev, xóa `.local/pgdata` và `.local/demo-password` (mất dữ liệu demo), rồi chạy lại.
 
@@ -61,7 +61,7 @@ Tốc độ đo trên máy này, Chrome 159, cỡ màn hình điện thoại: m�
 ## Chưa làm
 
 - Thử trên iPhone và Android thật, HTTPS cho điện thoại, micro thật, ngắt mạng lâu, hệ điều hành thu hồi bộ nhớ.
-- Chuyển giọng nói và đọc tem thật. Cổng hóa đơn và chữ ký số thật; bảng `outbox_messages` để sẵn, chưa có tiến trình đọc. Khi có cổng thật phải gửi ngoài giao dịch.
+- Thử chuyển giọng nói với model thật và giọng thợ thật: phần nối đã có (`Intake/Speech.cs`), mới kiểm với máy chủ giả. Đọc tem thật. Cổng hóa đơn và chữ ký số thật; bảng `outbox_messages` để sẵn, chưa có tiến trình đọc. Khi có cổng thật phải gửi ngoài giao dịch.
 - Màn hình quản trị người dùng, mẫu checklist, bảng giá, chứng chỉ (hiện qua seed); quên mật khẩu, MFA.
 - Dọn `change_feed`, `sync_operations` theo thời gian; mã hóa bản sao lưu; quy trình yêu cầu của chủ thể dữ liệu và báo sự cố 72 giờ.
 - Kéo thả lịch, tồn kho, bảo trì định kỳ, mẫu xây dựng và PCCC (khóa tới khi có người có chuyên môn duyệt).

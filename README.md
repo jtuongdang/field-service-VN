@@ -47,8 +47,9 @@ Everything runs on one computer and listens only on `127.0.0.1`. The interface i
 | --- | --- |
 | Jobs, checklists, photos, quotes, signatures, documents | Work with demo data |
 | Working offline and syncing later | Works in desktop Chrome. Not tried on a real phone |
-| Voice notes | Recorded and played back. **Not** turned into text |
-| Suggested symptom, error code and serial | **No AI yet.** With `--ai-fixture`, fixed rules read labelled sample text. Without it, everything is typed in |
+| Voice notes | Recorded and played back |
+| Voice to text | Connector ready with `--whisper`, for a whisper.cpp server you run on the same computer. Tested with a stand-in server only, **not yet with a real speech model** |
+| Suggested symptom, error code and serial | Fixed rules, not AI. They read the voice text, so they need `--whisper`, or `--ai-fixture` for labelled sample text. Otherwise everything is typed in |
 | Local AI model | Optional, with `--ollama`. The small model tested got 5 of 10 error codes and 1 of 10 symptoms right, so it is not usable yet |
 | Sending to an invoice provider | Simulated. Nothing leaves the computer |
 | On-screen signature | Confirms the service. It is not a digital signature |
@@ -118,6 +119,7 @@ The first run installs packages, builds the app, and creates the database and de
 | Option | Effect |
 | --- | --- |
 | `--ai-fixture` | Labelled sample text for voice notes and equipment labels |
+| `--whisper` | Turn voice notes into text with a [whisper.cpp server](https://github.com/ggml-org/whisper.cpp/tree/master/examples/server) already running on `127.0.0.1:8080`. Needs `ffmpeg`. Set `Ai__WhisperUrl` for another local port |
 | `--ollama` | Draft suggestions with a model already running in Ollama on this computer. Add `--ai-fixture` to see them in the app |
 | `--no-build` | Start without rebuilding |
 
@@ -161,7 +163,7 @@ npm run dev --prefix web
 | `node scripts/eval-draft.mjs` | Score the suggestions on ten made-up sentences. Adds a test job to the demo data |
 | `scripts/clean` | List what can be cleaned up. Add `--apply` to delete it |
 
-On 30 December 2026 all tests passed: 87 server tests on PostgreSQL, 38 interface tests and 25 browser tests in Chrome. They use a temporary database, not your demo data.
+On 30 December 2026 all tests passed: 152 server tests on PostgreSQL, 38 interface tests and 25 browser tests in Chrome. They use a temporary database, not your demo data.
 
 ### Architecture
 
@@ -249,8 +251,9 @@ Mọi thứ chạy trên một máy và chỉ nghe ở `127.0.0.1`.
 | --- | --- |
 | Phiếu, checklist, ảnh, báo giá, chữ ký, tài liệu | Chạy được với dữ liệu demo |
 | Làm khi mất mạng, đồng bộ sau | Chạy được trên Chrome máy tính. Chưa thử điện thoại thật |
-| Ghi âm | Ghi và nghe lại được. **Chưa** chuyển thành chữ |
-| Gợi ý triệu chứng, mã lỗi, serial | **Chưa có AI.** Khi bật `--ai-fixture`, luật cố định đọc dữ liệu mẫu có nhãn. Không bật thì nhập tay |
+| Ghi âm | Ghi và nghe lại được |
+| Giọng nói thành chữ | Đã có phần nối, bật bằng `--whisper`, dùng máy chủ whisper.cpp chạy trên cùng máy. Mới thử với máy chủ giả, **chưa thử với model nhận giọng thật** |
+| Gợi ý triệu chứng, mã lỗi, serial | Luật cố định, không phải AI. Luật đọc phần chữ của bản ghi nên cần `--whisper`, hoặc `--ai-fixture` để xem dữ liệu mẫu có nhãn. Không bật thì nhập tay |
 | Model AI trên máy | Tùy chọn `--ollama`. Model nhỏ đã thử chỉ đúng 5/10 mã lỗi và 1/10 triệu chứng, chưa dùng được |
 | Gửi nhà cung cấp hóa đơn | Mô phỏng, không gửi gì ra ngoài |
 | Ký trên màn hình | Xác nhận dịch vụ, không phải chữ ký số |
@@ -295,7 +298,7 @@ Các tài khoản demo dùng chung một mật khẩu ngẫu nhiên trong `.loca
 
 ### Kiểm thử
 
-Ngày 30/12/2026, `scripts/check` đạt toàn bộ: 87 test máy chủ, 38 test giao diện và 25 ca trên Chrome.
+Ngày 30/12/2026, `scripts/check` đạt toàn bộ: 152 test máy chủ, 38 test giao diện và 25 ca trên Chrome.
 
 ### Giới hạn
 
