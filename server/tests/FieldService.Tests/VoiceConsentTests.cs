@@ -128,11 +128,33 @@ public class VoiceReviewTests : IClassFixture<Server>
     public async Task Review_approved_before_withdrawal_is_kept_and_labelled_ai_even_after_purge(bool purged)
     {
         var (tech, wo, consent, run, symptom) = await Drafted();
-        var approved = DateTimeOffset.UtcNow.AddSeconds(-5);
+        var approved = Review(wo, run, symptom, "transcript");
+        await tech.Applied(approved);
         await Voice.Withdraw(tech, wo, consent);
         if (purged) await PurgeDraft(run);
-        await tech.Applied(Review(wo, run, symptom, "transcript", approved));
+        // Mất phản hồi, gửi lại đúng mã lệnh không tạo ghi chú thứ hai.
+        Assert.Equal("duplicate", Assert.Single(await tech.Push(approved)).GetProperty("status").GetString());
         Assert.Equal(new[] { "ai-reviewed" }, await Sources(wo));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Late_voice_review_is_rejected_even_if_the_other_device_clock_is_slow(bool supplement)
+    {
+        var (tech, wo, consent, run, symptom) = await Drafted();
+        var second = await _s.Login("ky.thuat1");
+        if (supplement) await tech.Applied(Review(wo, run, "Đã kiểm tra", "none"));
+        await Voice.Withdraw(tech, wo, consent);
+        var delayed = Client.Op("extraction.review", wo, new
+        {
+            runId = run, workOrderId = wo, supplement,
+            fields = new[] { new { kind = "symptom", noteId = Guid.NewGuid(), value = symptom + ".", suggestedFrom = "transcript" } },
+        }, at: DateTimeOffset.UtcNow.AddSeconds(-30));
+        var result = Assert.Single(await second.Push(delayed));
+        Assert.Equal("audio_unavailable", result.GetProperty("code").GetString());
+        Assert.Equal(supplement ? 1 : 0, (await Sources(wo)).Length);
+        Assert.False(await _s.With(db => db.FieldEvidence.AnyAsync(n => n.WorkOrderId == wo && n.Text.Contains(symptom))));
     }
 
     [Theory]
@@ -157,6 +179,27 @@ public class VoiceReviewTests : IClassFixture<Server>
         Assert.Equal(new[] { "manual" }, await Sources(wo));
         var log = await _s.With(db => db.ExtractionRuns.Where(x => x.Id == run).Select(x => x.ReviewJson).SingleAsync());
         Assert.Equal(JsonValueKind.Null, JsonSerializer.Deserialize<JsonElement>(log!)[0].GetProperty("suggested").ValueKind);
+    }
+
+    [Fact]
+    public async Task Supplement_retains_provenance_and_does_not_replace_the_original_review()
+    {
+        var (tech, wo, _, run, symptom) = await Drafted();
+        var second = await _s.Login("ky.thuat1");
+        object Supplement() => Client.Op("extraction.review", wo, new
+        {
+            runId = run, workOrderId = wo, supplement = true,
+            fields = new[] { new { kind = "symptom", noteId = Guid.NewGuid(), value = symptom + ".", suggestedFrom = "transcript" } },
+        });
+        Assert.Equal("bad_status", Assert.Single(await second.Push(Supplement())).GetProperty("code").GetString());
+        await tech.Applied(Review(wo, run, "Đã đo lại", "transcript"));
+        Task<string?> Log() => _s.With(db => db.ExtractionRuns.Where(r => r.Id == run).Select(r => r.ReviewJson).SingleAsync());
+        var before = await Log();
+        await second.Applied(Supplement());
+        Assert.NotNull(before);
+        Assert.Equal(before, await Log());
+        Assert.True(await _s.With(db => db.FieldEvidence.AnyAsync(n => n.WorkOrderId == wo && n.ExtractionId == run
+            && n.Text == symptom + "." && n.Source == "ai-reviewed")));
     }
 
     [Fact]

@@ -246,6 +246,79 @@ describe('hàng đợi ngoại tuyến', () => {
     expect(await box()).toEqual([]);
   });
 
+  it('phiếu cũ đến muộn không khôi phục nguồn đã rút và không xóa bản ghi khác', async () => {
+    server.online = false;
+    const at = new Date().toISOString();
+    const both = ['a', 'b'];
+    const cached = order({
+      consents: both.map((key) => ({ id: key, purpose: 'audio', subjectName: 'KT', granted: true, noticeVersion: 'v1', recordedAt: at, withdrawnAt: null })),
+      attachments: both.map((key) => ({ id: key, kind: 'audio', mime: 'audio/wav', size: 8, sha256: '', caption: null, inReport: false,
+        consentId: key, status: 'Ready', rejectReason: null, capturedAt: at })),
+      runs: both.map((key) => ({ id: key, captureId: key, workOrderId: id, audioAttachmentId: key, imageAttachmentId: null, manualText: null,
+        status: 'NeedsReview', provider: 'test', providerVersion: '1', isFixture: true, transcript: 'nội dung ' + key, ocrText: null, warnings: [], createdAt: at, draft: null })),
+    });
+    await store.db.orders.put({ id, order: cached, revoked: 0 });
+    const review = (key: string) => store.enqueue(id, 'extraction.review', { workOrderId: id, runId: key,
+      fields: [{ noteId: key, kind: 'symptom', value: 'nội dung ' + key, suggestedFrom: 'transcript' }] });
+    await review('a');
+    await review('b');
+    await store.enqueue(id, 'consent.withdraw', { workOrderId: id, consentId: 'a' });
+    await settle();
+    await store.receive({ cursor: 'c3', workOrders: [cached], catalog: null }, false, Date.now());
+    expect((await store.db.orders.get(id))!.order.runs.map((r) => r.transcript)).toEqual([null, 'nội dung b']);
+    expect((await box()).map((i) => i.payload.runId ?? i.type)).toEqual(['b', 'consent.withdraw']);
+    await expect(review('a')).rejects.toThrow('không còn khả dụng');
+  });
+
+  it.each(['tombstone', 'bootstrap', 'nâng cấp ngoại tuyến'])('dọn cả tệp lỗi và tệp mồ côi, không xóa ảnh và ghi chú (%s)', async (mode) => {
+    server.online = false;
+    await store.recordAudio(id, new ArrayBuffer(8), { mime: 'audio/wav', subjectName: 'KT', noticeVersion: 'v1' });
+    const photo = await store.addFile(id, new ArrayBuffer(12), { kind: 'photo', mime: 'image/jpeg', caption: null, inReport: true, consentId: null });
+    const text = await note('giữ ghi chú');
+    await store.enqueue(id, 'wo.complete', { workOrderId: id, summary: 'Xong' });
+    await settle();
+    const audio = (await box()).find((i) => i.payload.kind === 'audio')!;
+    await store.db.outbox.update(audio.seq!, { status: 'attention', error: { status: 'invalid', code: 'too_large', message: '413', detail: null } });
+    await store.db.files.add({ id: 'orphan', workOrderId: id, mime: 'audio/webm', data: new ArrayBuffer(16), createdAt: Date.now() });
+    if (mode === 'nâng cấp ngoại tuyến') {
+      await store.db.orders.update(id, { revoked: 1 });
+      await store.db.set('bootstrapVersion', 4);
+      await settle();
+    } else {
+      await store.receive({ catalog: null, cursor: 'c3', workOrders: [], tombstones: mode === 'tombstone' ? [id] : [] }, mode === 'bootstrap', Date.now());
+    }
+    expect((await store.db.orders.get(id))?.revoked).toBe(1);
+    expect(await store.db.files.toCollection().primaryKeys()).toEqual([photo]);
+    const items = await box();
+    expect(items.map((i) => i.type)).toEqual(['media', 'note.add', 'wo.complete']);
+    expect(items[2]!.after).toEqual([photo, text]);
+  });
+
+  it('dọn lệnh bị từ chối từ bản cũ khi ngoại tuyến, giữ trường độc lập và nối lại lệnh phụ thuộc', async () => {
+    server.online = false;
+    const fields = [
+      { kind: 'symptom', noteId: 'n1', value: 'giọng nói', suggestedFrom: 'transcript' },
+      { kind: 'errorCode', noteId: 'n2', value: 'nguồn chưa rõ' },
+      { kind: 'note', noteId: 'n3', value: 'tự ghi', suggestedFrom: 'none' },
+      { kind: 'serial', noteId: 'n4', value: 'ABC', suggestedFrom: 'imageOcr' },
+    ];
+    await store.db.outbox.add({
+      id: 'old', type: 'extraction.review', workOrderId: id, kind: 'op', status: 'attention', baseVersion: null,
+      capturedAt: new Date().toISOString(), attempts: 1, after: [], appliedAt: null, payload: { workOrderId: id, runId: 'r', fields },
+      error: { code: 'audio_unavailable', status: 'conflict', message: 'Không còn bản ghi', detail: null },
+    });
+    await store.enqueue(id, 'wo.complete', { workOrderId: id, summary: 'Xong' });
+    await settle();
+    const items = await box();
+    expect(items[0]!.id).not.toBe('old');
+    expect(items[0]).toMatchObject({ status: 'pending', error: null, payload: { fields: fields.slice(2) } });
+    expect(items[1]!.after).toEqual([items[0]!.id]);
+    server.online = true;
+    await settle();
+    expect(server.applied).toEqual(['extraction.review', 'wo.complete']);
+    expect(server.pushes[0][0].payload.fields).toEqual(fields.slice(2));
+  });
+
   it.each(['tải toàn bộ', 'nhiều trang', 'gỡ từ máy khác'])('gỡ phiếu còn ghi chú, dọn dữ liệu ghi âm trong IndexedDB (%s)', async (mode) => {
     const full = mode === 'tải toàn bộ';
     server.online = false;

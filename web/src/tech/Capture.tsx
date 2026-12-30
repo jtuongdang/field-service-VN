@@ -162,24 +162,18 @@ export function ReviewDialog({ order, run, onClose }: { order: Order; run: Run; 
   const [saving, setSaving] = useState(false);
   // Gợi ý có thể được duyệt ở máy khác khi đang gõ. Giữ phần đã gõ và cho lưu thành ghi nhận riêng.
   const elsewhere = run.status === 'Reviewed' && !saving;
-  const typed = [...FIELDS.map(([k]) => ({ kind: k as string, value: clean(edits[k]?.value) })), { kind: 'note', value: clean(note) }].filter((f) => f.value);
-  const review = async () => {
+  const typed = fields.filter((f) => f.kind === 'note' || edits[f.kind] !== undefined);
+  const review = async (supplement = false) => {
     setSaving(true);
-    if (await saved(() => store.enqueue(order.id, 'extraction.review', { runId: run.id, workOrderId: order.id, fields }))) onClose();
+    // Gửi cả nguồn và mã lượt trích xuất kể cả khi đã có người duyệt ở máy khác.
+    if (await saved(() => store.enqueue(order.id, 'extraction.review', {
+      runId: run.id, workOrderId: order.id, fields: supplement ? typed : fields, ...(supplement && { supplement }),
+    }))) onClose();
     else setSaving(false);
-  };
-  const keep = async () => {
-    setSaving(true);
-    for (const f of typed) {
-      if (!(await saved(() => store.enqueue(order.id, 'note.add', { id: crypto.randomUUID(), workOrderId: order.id, kind: f.kind, text: f.value })))) return setSaving(false);
-      // Bỏ phần đã lưu khỏi biểu mẫu để lần thử lại không ghi trùng.
-      if (f.kind === 'note') setNote(''); else setEdits((e) => ({ ...e, [f.kind]: { value: '', source: 'none' } }));
-    }
-    onClose();
   };
   const wide = window.innerWidth >= 640;
   return (
-    <Dialog title="Duyệt gợi ý" onClose={onClose} large foot={elsewhere ? <button className="btn primary" disabled={typed.length === 0} onClick={() => void keep()}>Lưu phần đã gõ thành ghi nhận</button> : <><label className="check grow"><input type="checkbox" checked={ok} onChange={(e) => setOk(e.target.checked)} /><span>Tôi đã đối chiếu từng trường với nguồn</span></label>
+    <Dialog title="Duyệt gợi ý" onClose={onClose} large foot={elsewhere ? <button className="btn primary" disabled={typed.length === 0} onClick={() => void review(true)}>Lưu phần đã gõ thành ghi nhận</button> : <><label className="check grow"><input type="checkbox" checked={ok} onChange={(e) => setOk(e.target.checked)} /><span>Tôi đã đối chiếu từng trường với nguồn</span></label>
       <button className="btn primary" disabled={!ok || fields.length === 0 || saving} onClick={() => void review()}>Lưu vào phiếu</button></>}>
       <div className="dlg-body stack">
         {elsewhere && <p className="note bad" role="alert">Gợi ý này vừa được duyệt ở máy khác. {typed.length ? 'Phần bạn đã gõ vẫn còn dưới đây và có thể lưu thành ghi nhận riêng.' : 'Bạn chưa gõ gì thêm, có thể đóng.'}</p>}

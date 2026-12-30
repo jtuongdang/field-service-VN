@@ -14,7 +14,7 @@ public sealed record CaptureSubmit(Guid CaptureId, Guid RunId, Guid WorkOrderId,
 /// Null là lệnh từ bản ứng dụng cũ chưa gửi trường này.
 /// </summary>
 public sealed record ReviewField(string Kind, Guid NoteId, string Value, string? SuggestedFrom = null);
-public sealed record ExtractionReview(Guid RunId, Guid WorkOrderId, List<ReviewField> Fields);
+public sealed record ExtractionReview(Guid RunId, Guid WorkOrderId, List<ReviewField> Fields, bool Supplement = false);
 
 public sealed class Captures
 {
@@ -81,33 +81,26 @@ public sealed class Captures
         return run;
     }
 
-    /// <summary>
-    /// Lúc người nói rút đồng ý cho bản ghi của lượt này. Lấy giờ trên máy đã rút nếu sớm hơn giờ máy chủ nhận,
-    /// để phân biệt nội dung duyệt trước khi rút (được giữ) với nội dung duyệt sau đó dù cả hai được gửi cùng lúc.
-    /// </summary>
-    private async Task<DateTimeOffset?> VoiceWithdrawnAt(ExtractionRun run)
-    {
-        var consent = await (from cap in Db.CaptureBundles
-                             join m in Db.Attachments on new { cap.TenantId, Id = cap.AudioAttachmentId } equals new { m.TenantId, Id = (Guid?)m.Id }
-                             join k in Db.Consents on new { m.TenantId, Id = m.ConsentId } equals new { k.TenantId, Id = (Guid?)k.Id }
-                             where cap.TenantId == A.TenantId && cap.Id == run.CaptureId && k.WithdrawnAt != null
-                             select new { k.Id, k.WithdrawnAt }).SingleOrDefaultAsync();
-        if (consent == null) return null;
-        var local = await Db.AuditEvents.Where(x => x.TenantId == A.TenantId && x.Action == "consent.withdraw" && x.EntityId == consent.Id).MinAsync(x => x.LocalRecordedAt);
-        return local < consent.WithdrawnAt ? local : consent.WithdrawnAt;
-    }
+    // Unit.Run tuần tự hóa các lệnh của cùng doanh nghiệp. Chỉ trạng thái đã ghi
+    // trên máy chủ quyết định còn được dùng nguồn âm thanh hay không.
+    private Task<bool> VoiceUnavailable(ExtractionRun run) =>
+        Db.CaptureBundles.AnyAsync(cap => cap.TenantId == A.TenantId && cap.Id == run.CaptureId && cap.AudioAttachmentId != null
+            && !Db.Attachments.Any(m => m.TenantId == cap.TenantId && m.WorkOrderId == cap.WorkOrderId && m.Id == cap.AudioAttachmentId
+                && m.Kind == "audio" && m.Status == MediaStatus.Ready && (m.PurgeAfter == null || m.PurgeAfter > _u.Now)
+                && Db.Consents.Any(k => k.TenantId == m.TenantId && k.WorkOrderId == m.WorkOrderId && k.Id == m.ConsentId
+                    && k.Purpose == "audio" && k.Granted && k.WithdrawnAt == null)));
 
     /// <summary>Người dùng duyệt từng trường. Lưu cả giá trị gợi ý và giá trị cuối để đo tỷ lệ sửa.</summary>
     public async Task<ExtractionRun> Review(ExtractionReview c, DateTimeOffset at)
     {
         var run = await Db.ExtractionRuns.SingleOrDefaultAsync(x => x.TenantId == A.TenantId && x.Id == c.RunId && x.WorkOrderId == c.WorkOrderId) ?? throw DomainException.NotFound("Không tìm thấy gợi ý.");
-        if (run.Status is not (RunStatus.NeedsReview or RunStatus.NeedsManual or RunStatus.Failed)) throw DomainException.Conflict("bad_status", "Gợi ý này đã được duyệt hoặc chưa xử lý xong.", new { serverStatus = run.Status });
         if (c.Fields.Count > 30) throw DomainException.Invalid("too_many", "Quá nhiều trường.");
-        var withdrawnAt = await VoiceWithdrawnAt(run);
-        if (withdrawnAt != null) RemoveAudioEvidence(run);
+        var voiceClosed = await VoiceUnavailable(run);
+        if (voiceClosed) RemoveAudioEvidence(run);
         var draft = run.DraftJson == null ? null : JsonNode.Parse(run.DraftJson);
-        var voiceClosed = withdrawnAt != null && at >= withdrawnAt;
-        var log = new List<object>();
+        var canReview = c.Supplement ? run.Status == RunStatus.Reviewed
+            : run.Status is RunStatus.NeedsReview or RunStatus.NeedsManual or RunStatus.Failed;
+        var fields = new List<(ReviewField Field, string? Suggested)>();
         foreach (var f in c.Fields)
         {
             if (f.SuggestedFrom is not (null or "none" or "transcript" or "imageOcr" or "manual")) throw DomainException.Invalid("bad_source", "Nguồn gợi ý không hợp lệ.");
@@ -121,12 +114,25 @@ public sealed class Captures
                 // gợi ý từ nguồn khác và ghi chú tự do. Yêu cầu nhập lại trường mơ hồ.
                 var unknown = key != null && f.SuggestedFrom == null && source is not ("imageOcr" or "manual");
                 if (f.SuggestedFrom == "transcript" || unknown)
-                    throw DomainException.Conflict("audio_unavailable", "Người nói đã rút đồng ý ghi âm nên không lưu được gợi ý lấy từ giọng nói. Hãy nhập tay nội dung cần giữ.");
+                    throw DomainException.Conflict("audio_unavailable", "Bản ghi không còn khả dụng nên không lưu được gợi ý lấy từ giọng nói. Hãy nhập tay nội dung cần giữ.");
             }
+            fields.Add((f, suggested));
+        }
+        if (!canReview) throw DomainException.Conflict("bad_status", "Gợi ý này đã được duyệt hoặc chưa xử lý xong.", new { serverStatus = run.Status });
+
+        var log = new List<object>();
+        foreach (var (f, suggested) in fields)
+        {
             // Dự thảo có thể đã bị dọn trước khi lệnh duyệt tới, nên dựa thêm vào nguồn mà máy ghi lại lúc duyệt.
             var fromAi = suggested != null || f.SuggestedFrom is not (null or "none");
             await _orders.AddNote(new NoteAdd(f.NoteId, c.WorkOrderId, f.Kind, f.Value), at, fromAi ? "ai-reviewed" : "manual", run.Id);
             log.Add(new { f.Kind, suggested, final = f.Value, edited = suggested != null && suggested != f.Value });
+        }
+        if (c.Supplement)
+        {
+            // Các ghi nhận bổ sung vẫn liên kết với nguồn, không thay bản đã duyệt ở máy khác.
+            _u.Audit("extraction.supplement", "extraction", run.Id, run.WorkOrderId, new { fields = log.Count }, at);
+            return run;
         }
         run.ReviewJson = JsonSerializer.Serialize(log, Json.Web);
         run.Status = RunStatus.Reviewed; run.ReviewedBy = A.UserId; run.ReviewedAt = _u.Now;

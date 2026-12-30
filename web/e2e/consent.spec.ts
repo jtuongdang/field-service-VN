@@ -1,4 +1,4 @@
-import { expect, test, type Page, type Route } from '@playwright/test';
+import { expect, test, type Browser, type Page, type Route } from '@playwright/test';
 import { assigned, login, openJob, photo, sql, started, sync } from './helpers';
 
 async function selectAudio(t: Page) {
@@ -169,6 +169,9 @@ test('rút đồng ý khi mất mạng ẩn ngay bản chép lời và gợi ý 
   t.once('dialog', (d) => void d.accept());
   await t.getByRole('button', { name: 'Rút đồng ý' }).click();
   await expect(card).toHaveCount(0);
+  const saved = JSON.parse((await localData(t, id)).snapshot);
+  expect(saved.order.runs[0]).toMatchObject({ transcript: null, draft: null });
+  expect(saved.order.consents[0].withdrawnAt).toBeTruthy();
   await t.getByRole('button', { name: /Bản ghi cần nhập tay/ }).click();
   const dialog = t.getByRole('dialog', { name: 'Duyệt gợi ý' });
   await expect(dialog.getByLabel('Triệu chứng')).toHaveValue('');
@@ -244,4 +247,137 @@ test('gợi ý được duyệt ở máy khác thì phần đang gõ vẫn còn 
   await sync(b);
   expect(sql(`select source from field_evidence where work_order_id='${id}' and text='Đệm chân máy đã mòn'`)).toBe('manual');
   expect(sql(`select count(*) from field_evidence where work_order_id='${id}' and source='ai-reviewed'`)).toBe('2');
+});
+
+async function job(browser: Browser, title: string) {
+  const office = (await login(browser, 'dieu.phoi')).page;
+  const { id } = await assigned(office, title);
+  const { page, ctx } = await login(browser, 'ky.thuat1', true);
+  await openJob(page, title);
+  await started(page);
+  return { page, ctx, id };
+}
+
+async function withdrawOnOtherDevice(page: Page, id: string) {
+  page.once('dialog', (d) => void d.accept());
+  await page.getByRole('button', { name: 'Rút đồng ý' }).click();
+  await expect(page.getByText('bản ghi sẽ bị xóa')).toBeVisible();
+  await sync(page);
+  expect(sql(`select withdrawn_at is not null from consents where work_order_id='${id}'`)).toBe('t');
+}
+
+// Đọc dữ liệu thật trên máy, kể cả những mục giao diện đã ẩn.
+function localData(page: Page, id: string) {
+  return page.evaluate(async (orderId) => {
+    const name = (await indexedDB.databases()).find((d) => d.name?.startsWith('fsvn-'))!.name!;
+    function read<T>(request: IDBRequest<T>) {
+      return new Promise<T>((resolve, reject) => {
+        request.onsuccess = () => resolve(request.result);
+        request.onerror = () => reject(request.error);
+      });
+    }
+    const db = await read(indexedDB.open(name));
+    const tx = db.transaction(['orders', 'outbox', 'files']);
+    const [order, items, files] = await Promise.all([
+      read(tx.objectStore('orders').get(orderId)),
+      read(tx.objectStore('outbox').index('workOrderId').getAll(orderId)),
+      read(tx.objectStore('files').index('workOrderId').getAll(orderId)),
+    ]);
+    db.close();
+    return { snapshot: JSON.stringify(order ?? null), queue: items.map((i) => i.type), bytes: files.map((f) => f.data.byteLength) };
+  }, id);
+}
+
+for (const skew of [-30_000, 0]) test(`từ chối gợi ý sau khi máy khác rút, dọn cả khi pull lỗi (lệch ${skew} ms)`, async ({ browser }) => {
+  const title = 'Duyệt ngoại tuyến sau khi rút ' + skew;
+  const { page: a, ctx, id } = await job(browser, title);
+  const card = await suggested(a);
+  const { page: b } = await login(browser, 'ky.thuat1', true);
+  await openJob(b, title);
+  await card.click();
+  await ctx.setOffline(true);
+  const dialog = a.getByRole('dialog');
+  const symptom = await dialog.getByLabel('Triệu chứng').inputValue();
+  expect(symptom).toBeTruthy();
+  await withdrawOnOtherDevice(b, id);
+  if (skew) await a.clock.setFixedTime(new Date(Date.now() + skew));
+  await dialog.getByRole('checkbox').check();
+  await dialog.getByRole('button', { name: 'Lưu vào phiếu' }).click();
+  await expect(dialog).toHaveCount(0);
+  expect((await localData(a, id)).queue).toContain('extraction.review');
+  await ctx.route('**/api/v1/sync/pull**', (r) => r.fulfill({ status: 503, json: {} }));
+  const pushed = a.waitForResponse('**/api/v1/sync/push');
+  await ctx.setOffline(false);
+  await a.evaluate(() => window.dispatchEvent(new Event('online')));
+  expect((await (await pushed).json()).results).toContainEqual(expect.objectContaining({ code: 'audio_unavailable' }));
+  await expect.poll(async () => (await localData(a, id)).queue).toEqual([]);
+  expect(sql(`select count(*) from field_evidence where work_order_id='${id}'`)).toBe('0');
+  await a.reload();
+  await a.getByRole('navigation').getByRole('button', { name: /Đồng bộ/ }).click();
+  await expect(a.getByRole('heading', { name: 'Đang chờ gửi' })).toBeVisible();
+  await expect(a.getByText(/Đã bỏ gợi ý chưa lưu/)).toBeVisible();
+  await expect(a.getByText(symptom, { exact: false })).toHaveCount(0);
+  await expect(a.getByText('Xuất ra tệp')).toHaveCount(0);
+  await expect(a.getByText('Giữ bản của tôi')).toHaveCount(0);
+  const local = await localData(a, id);
+  expect(local.snapshot).not.toContain(symptom);
+  expect(local.queue).toEqual([]);
+});
+
+test('lưu phần đã gõ sau khi máy khác duyệt rồi rút chỉ giữ ghi chú độc lập', async ({ browser }) => {
+  const title = 'Ghi nhận riêng sau khi rút';
+  const { page: a, ctx, id } = await job(browser, title);
+  const card = await suggested(a);
+  const { page: b } = await login(browser, 'ky.thuat1', true);
+  await openJob(b, title);
+  await card.click();
+  const dialog = a.getByRole('dialog');
+  const symptom = dialog.getByLabel('Triệu chứng');
+  const edit = (await symptom.inputValue()) + '.';
+  await symptom.fill(edit);
+  await dialog.getByLabel('Ghi chú thêm').fill('Đã kiểm tra nguồn điện');
+  await b.getByRole('button', { name: /Có gợi ý cần duyệt/ }).click();
+  const other = b.getByRole('dialog');
+  await other.getByLabel('Triệu chứng').fill('Đã đo lại bằng tay');
+  await other.getByRole('checkbox').check();
+  await other.getByRole('button', { name: 'Lưu vào phiếu' }).click();
+  await expect(other).toHaveCount(0);
+  const keep = dialog.getByRole('button', { name: 'Lưu phần đã gõ thành ghi nhận' });
+  await expect(async () => {
+    await a.evaluate(() => window.dispatchEvent(new Event('online')));
+    await expect(keep).toBeVisible({ timeout: 1200 });
+  }).toPass({ timeout: 12_000 });
+  await ctx.setOffline(true);
+  await withdrawOnOtherDevice(b, id);
+  await keep.click();
+  await expect(dialog).toHaveCount(0);
+  expect((await localData(a, id)).queue).toEqual(['extraction.review']);
+  await ctx.setOffline(false);
+  await a.evaluate(() => window.dispatchEvent(new Event('online')));
+  await a.getByRole('navigation').getByRole('button', { name: /Đồng bộ/ }).click();
+  await expect(a.getByText('Không còn mục chờ gửi.')).toBeVisible();
+  const notes = sql(`select source,text from field_evidence where work_order_id='${id}' order by received_at`);
+  expect(notes).not.toContain(edit);
+  expect(notes).toContain('ai-reviewed|Đã đo lại bằng tay');
+  expect(notes).toContain('manual|Đã kiểm tra nguồn điện');
+  expect((await localData(a, id)).queue).toEqual([]);
+});
+
+test('phiếu bị gỡ sau khi máy khác rút xóa tệp ghi âm bị lỗi 413 và lượt trích xuất đang chờ', async ({ browser }) => {
+  const title = 'Gỡ phiếu có bản ghi tải lỗi';
+  const { page, ctx, id } = await job(browser, title);
+  await ctx.route('**/api/v1/media/*/content', (r) => r.fulfill({ status: 413, json: { code: 'too_large', title: 'Tệp bị từ chối' } }));
+  await selectAudio(page);
+  await page.getByRole('button', { name: 'Lưu bản ghi' }).click();
+  await expect(page.getByText(/mục cần bạn xử lý/)).toBeVisible();
+  await expect.poll(async () => (await localData(page, id)).queue).toEqual(['media', 'capture.submit']);
+  expect((await localData(page, id)).bytes).toEqual([16044]);
+  await ctx.setOffline(true);
+  const { page: b } = await login(browser, 'ky.thuat1', true);
+  await openJob(b, title);
+  await withdrawOnOtherDevice(b, id);
+  sql(`update work_orders set status='Closed',updated_at=now()-interval '92 days' where id='${id}'`);
+  await ctx.setOffline(false);
+  await page.evaluate(() => window.dispatchEvent(new Event('online')));
+  await expect.poll(() => localData(page, id), { timeout: 12_000 }).toEqual({ snapshot: 'null', queue: [], bytes: [] });
 });

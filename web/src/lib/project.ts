@@ -53,7 +53,7 @@ export function apply(o: Order, i: OutboxItem): Order {
     case 'extraction.review':
       return {
         ...next, runs: o.runs.map((r) => (r.id === p.runId ? { ...r, status: 'Reviewed' } : r)),
-        notes: [...o.notes, ...(p.fields as { noteId: string; kind: string; value: string }[]).map((f) => ({ id: f.noteId, kind: f.kind, text: f.value, source: 'ai-reviewed', localRecordedAt: i.capturedAt, receivedAt: null }))],
+        notes: [...o.notes, ...(p.fields as { noteId: string; kind: string; value: string; suggestedFrom?: string }[]).map((f) => ({ id: f.noteId, kind: f.kind, text: f.value, source: f.suggestedFrom === 'none' ? 'manual' : 'ai-reviewed', localRecordedAt: i.capturedAt, receivedAt: null }))],
       };
     case 'media': {
       const a: Attachment = { id: p.id, kind: p.kind, mime: p.mime, size: p.size, sha256: p.sha256, caption: p.caption, inReport: p.inReport, consentId: p.consentId, status: 'Local', rejectReason: null, capturedAt: p.capturedAt };
@@ -78,9 +78,10 @@ export function project(order: Order, items: OutboxItem[]): Order {
 }
 
 /** Rút đồng ý có hiệu lực ngay trên máy: ẩn bản ghi, bản chép lời và gợi ý từ giọng nói, không chờ máy chủ xóa. Gợi ý từ nguồn khác được giữ. */
-export function hideWithdrawnVoice(o: Order, archived = false): Order {
+export function hideWithdrawnVoice(o: Order, archived = false, unavailable: ReadonlySet<string> = new Set()): Order {
   const withdrawn = new Set(o.consents.filter((c) => c.withdrawnAt).map((c) => c.id));
   const voice = new Set(o.attachments.filter((a) => a.kind === 'audio' && (archived || a.status === 'Purged' || (a.consentId && withdrawn.has(a.consentId)))).map((a) => a.id));
+  for (const id of unavailable) voice.add(id);
   if (!archived && !voice.size) return o;
   return {
     ...o,
