@@ -192,6 +192,10 @@ export class FieldStore {
       const fresh = item.kind === 'media' ? item.id : uid();
       await this.db.outbox.update(item.seq!, { id: fresh, status: 'pending', error: null, attempts: 0 });
       await this.rebase(item.workOrderId, item.id, fresh);
+      // Người dùng chọn dựa trên bản máy chủ kèm trong lỗi. Bản đó có thể mới hơn phiếu trên máy nếu lần tải về chưa xong.
+      const seen = (item.error?.detail as { serverVersion?: unknown } | null)?.serverVersion;
+      const base = (await this.db.outbox.get(item.seq!))!.baseVersion;
+      if (typeof seen === 'number' && base !== null && base < seen) await this.db.outbox.update(item.seq!, { baseVersion: seen });
     });
     void this.sync();
   }

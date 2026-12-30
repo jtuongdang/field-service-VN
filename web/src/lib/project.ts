@@ -1,5 +1,5 @@
 import type { OutboxItem } from './db';
-import type { Attachment, ChecklistResult, Material, Order } from './types';
+import type { Attachment, ChecklistResult, Material, Observation, Order } from './types';
 
 /** Các lệnh làm tăng phiên bản của phiếu. */
 export const TRANSITIONS = ['wo.start', 'wo.wait', 'wo.resume', 'wo.complete', 'wo.amend'];
@@ -74,7 +74,28 @@ export function blocked(items: OutboxItem[]): Set<string> {
 export function project(order: Order, items: OutboxItem[]): Order {
   const mine = items.filter((i) => i.workOrderId === order.id).sort((a, b) => a.seq! - b.seq!);
   const stop = blocked(mine);
-  return mine.filter((i) => !stop.has(i.id)).reduce(apply, order);
+  return hideWithdrawnVoice(mine.filter((i) => !stop.has(i.id)).reduce(apply, order));
+}
+
+/** Rút đồng ý có hiệu lực ngay trên máy: ẩn bản ghi, bản chép lời và gợi ý từ giọng nói, không chờ máy chủ xóa. Gợi ý từ nguồn khác được giữ. */
+function hideWithdrawnVoice(o: Order): Order {
+  const withdrawn = new Set(o.consents.filter((c) => c.withdrawnAt).map((c) => c.id));
+  const voice = new Set(o.attachments.filter((a) => a.kind === 'audio' && a.consentId && withdrawn.has(a.consentId)).map((a) => a.id));
+  if (!voice.size) return o;
+  return {
+    ...o,
+    attachments: o.attachments.map((a) => (voice.has(a.id) ? { ...a, status: 'Purged' as const } : a)),
+    runs: o.runs.map((r) => {
+      if (!r.audioAttachmentId || !voice.has(r.audioAttachmentId)) return r;
+      const keep = <T extends { source: Observation['source'] }>(x: T | null) => (x?.source.kind === 'transcript' ? null : x);
+      const d = r.draft && {
+        ...r.draft, symptom: keep(r.draft.symptom), assetSerial: keep(r.draft.assetSerial), errorCode: keep(r.draft.errorCode),
+        suggestedMaterials: r.draft.suggestedMaterials.filter((m) => m.source.kind !== 'transcript'),
+      };
+      const draft = d && (d.symptom || d.assetSerial || d.errorCode || d.suggestedMaterials.length) ? d : null;
+      return { ...r, transcript: null, draft, status: !draft && r.status === 'NeedsReview' ? 'NeedsManual' as const : r.status };
+    }),
+  };
 }
 
 export function netMaterials(ms: Material[]) {

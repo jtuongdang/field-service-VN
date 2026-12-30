@@ -9,7 +9,11 @@ using Microsoft.EntityFrameworkCore;
 namespace FieldService.Api.Intake;
 
 public sealed record CaptureSubmit(Guid CaptureId, Guid RunId, Guid WorkOrderId, Guid? AudioAttachmentId, Guid? ImageAttachmentId, string? ManualText);
-public sealed record ReviewField(string Kind, Guid NoteId, string Value);
+/// <summary>
+/// SuggestedFrom là nguồn của gợi ý hiện trên máy lúc duyệt: transcript, imageOcr, manual, hoặc none khi người dùng tự nhập.
+/// Null là lệnh từ bản ứng dụng cũ chưa gửi trường này.
+/// </summary>
+public sealed record ReviewField(string Kind, Guid NoteId, string Value, string? SuggestedFrom = null);
 public sealed record ExtractionReview(Guid RunId, Guid WorkOrderId, List<ReviewField> Fields);
 
 public sealed class Captures
@@ -66,6 +70,22 @@ public sealed class Captures
         return run;
     }
 
+    /// <summary>
+    /// Lúc người nói rút đồng ý cho bản ghi của lượt này. Lấy giờ trên máy đã rút nếu sớm hơn giờ máy chủ nhận,
+    /// để phân biệt nội dung duyệt trước khi rút (được giữ) với nội dung duyệt sau đó dù cả hai được gửi cùng lúc.
+    /// </summary>
+    private async Task<DateTimeOffset?> VoiceWithdrawnAt(ExtractionRun run)
+    {
+        var consent = await (from cap in Db.CaptureBundles
+                             join m in Db.Attachments on new { cap.TenantId, Id = cap.AudioAttachmentId } equals new { m.TenantId, Id = (Guid?)m.Id }
+                             join k in Db.Consents on new { m.TenantId, Id = m.ConsentId } equals new { k.TenantId, Id = (Guid?)k.Id }
+                             where cap.TenantId == A.TenantId && cap.Id == run.CaptureId && k.WithdrawnAt != null
+                             select new { k.Id, k.WithdrawnAt }).SingleOrDefaultAsync();
+        if (consent == null) return null;
+        var local = await Db.AuditEvents.Where(x => x.TenantId == A.TenantId && x.Action == "consent.withdraw" && x.EntityId == consent.Id).MinAsync(x => x.LocalRecordedAt);
+        return local < consent.WithdrawnAt ? local : consent.WithdrawnAt;
+    }
+
     /// <summary>Người dùng duyệt từng trường. Lưu cả giá trị gợi ý và giá trị cuối để đo tỷ lệ sửa.</summary>
     public async Task<ExtractionRun> Review(ExtractionReview c, DateTimeOffset at)
     {
@@ -73,12 +93,25 @@ public sealed class Captures
         if (run.Status is not (RunStatus.NeedsReview or RunStatus.NeedsManual or RunStatus.Failed)) throw DomainException.Conflict("bad_status", "Gợi ý này đã được duyệt hoặc chưa xử lý xong.", new { serverStatus = run.Status });
         if (c.Fields.Count > 30) throw DomainException.Invalid("too_many", "Quá nhiều trường.");
         var draft = run.DraftJson == null ? null : JsonNode.Parse(run.DraftJson);
+        var withdrawnAt = await VoiceWithdrawnAt(run);
+        var voiceClosed = withdrawnAt != null && at >= withdrawnAt;
         var log = new List<object>();
         foreach (var f in c.Fields)
         {
+            if (f.SuggestedFrom is not (null or "none" or "transcript" or "imageOcr" or "manual")) throw DomainException.Invalid("bad_source", "Nguồn gợi ý không hợp lệ.");
             var key = f.Kind switch { "symptom" => "symptom", "errorCode" => "errorCode", "serial" => "assetSerial", "note" => null, _ => throw DomainException.Invalid("bad_kind", "Trường duyệt không hợp lệ.") };
-            var suggested = key == null ? null : draft?[key]?["value"]?.GetValue<string>();
-            await _orders.AddNote(new NoteAdd(f.NoteId, c.WorkOrderId, f.Kind, f.Value), at, suggested == null ? "manual" : "ai-reviewed", run.Id);
+            var field = key == null ? null : draft?[key];
+            var suggested = field?["value"]?.GetValue<string>();
+            if (voiceClosed)
+            {
+                var spoken = field?["source"]?["kind"]?.GetValue<string>() == "transcript";
+                if (f.SuggestedFrom == "transcript" || (f.SuggestedFrom == null && spoken && f.Value.Trim() == suggested))
+                    throw DomainException.Conflict("audio_unavailable", "Người nói đã rút đồng ý ghi âm nên không lưu được gợi ý lấy từ giọng nói. Hãy nhập tay nội dung cần giữ.");
+                if (spoken) suggested = null;
+            }
+            // Dự thảo có thể đã bị dọn trước khi lệnh duyệt tới, nên dựa thêm vào nguồn mà máy ghi lại lúc duyệt.
+            var fromAi = suggested != null || f.SuggestedFrom is not (null or "none");
+            await _orders.AddNote(new NoteAdd(f.NoteId, c.WorkOrderId, f.Kind, f.Value), at, fromAi ? "ai-reviewed" : "manual", run.Id);
             log.Add(new { f.Kind, suggested, final = f.Value, edited = suggested != null && suggested != f.Value });
         }
         run.ReviewJson = JsonSerializer.Serialize(log, Json.Web);

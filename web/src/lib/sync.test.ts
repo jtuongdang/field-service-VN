@@ -1,5 +1,6 @@
 import 'fake-indexeddb/auto';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { call, OfflineError } from './api';
 import { FieldStore } from './sync';
 import { order } from './testdata';
 import type { Order } from './types';
@@ -213,5 +214,47 @@ describe('hàng đợi ngoại tuyến', () => {
     await settle();
     expect(server.applied).toEqual(['consent.withdraw']);
     expect(await box()).toEqual([]);
+  });
+
+  it('giữ bản của mình khi chưa kịp tải bản mới vẫn gửi theo phiên bản máy chủ vừa báo', async () => {
+    server.online = false;
+    await store.enqueue(id, 'checklist.set', { workOrderId: id, itemKey: 'dong-dien', state: 'ok', value: '15.5', note: null });
+    const [item] = await box();
+    expect(item!.baseVersion).toBe(0);
+    await store.db.outbox.update(item!.seq!, { status: 'attention', error: { status: 'conflict', code: 'version_conflict', message: 'x', detail: { serverVersion: 1, baseVersion: 0, server: {} } } });
+    await store.resend(item!.id);
+    const [again] = await box();
+    expect(again!.id).not.toBe(item!.id);
+    expect(again!.baseVersion).toBe(1);
+  });
+
+  it('trình duyệt chưa có AbortSignal.any vẫn gửi được bản ghi âm và các mục phía sau', async () => {
+    const any = Object.getOwnPropertyDescriptor(AbortSignal, 'any')!;
+    Object.defineProperty(AbortSignal, 'any', { ...any, value: undefined });
+    try {
+      await start();
+      await store.recordAudio(id, new ArrayBuffer(8), { mime: 'audio/wav', subjectName: 'KT', noticeVersion: 'v1' });
+      await note('ghi chú sau bản ghi');
+      await settle();
+      expect([...server.media.values()]).toEqual(['Ready']);
+      expect(server.applied).toEqual(['wo.start', 'consent.record', 'capture.submit', 'note.add']);
+      expect(await box()).toEqual([]);
+    } finally { Object.defineProperty(AbortSignal, 'any', any); }
+  });
+});
+
+describe('giới hạn thời gian và hủy yêu cầu', () => {
+  const hang = () => vi.stubGlobal('fetch', (_: string, i: RequestInit) => new Promise((_ok, no) => {
+    if (i.signal!.aborted) no(i.signal!.reason);
+    i.signal!.addEventListener('abort', () => no(i.signal!.reason));
+  }));
+  it('nơi gọi hủy, đã hủy từ trước, hoặc hết giờ đều dừng yêu cầu', async () => {
+    hang();
+    const stop = new AbortController();
+    const running = call('PUT', '/x', undefined, 60_000, stop.signal);
+    stop.abort();
+    await expect(running).rejects.toBeInstanceOf(OfflineError);
+    await expect(call('PUT', '/x', undefined, 60_000, stop.signal)).rejects.toBeInstanceOf(OfflineError);
+    await expect(call('PUT', '/x', undefined, 20, new AbortController().signal)).rejects.toBeInstanceOf(OfflineError);
   });
 });

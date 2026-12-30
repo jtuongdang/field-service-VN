@@ -27,7 +27,7 @@ export function OrderPage({ id, back }: { id: string; back: () => void }) {
   const waiting = (o.status === 'WaitingApproval' || o.status === 'WaitingParts') && !data.revoked;
   const missing = o.checklist.items.filter((i) => i.required && !o.results.some((r) => r.itemKey === i.key));
   const review = o.runs.filter((r) => ['NeedsReview', 'NeedsManual', 'Failed'].includes(r.status));
-  const reviewing = open && typeof open === 'object' && 'review' in open ? review.find((r) => r.id === open.review) : undefined;
+  const reviewing = open && typeof open === 'object' && 'review' in open ? o.runs.find((r) => r.id === open.review) : undefined;
   const processing = o.runs.filter((r) => ['Local', 'Queued', 'Running'].includes(r.status)).length;
   const snap = o.snapshots.filter((s) => s.status !== 'Superseded').at(-1);
   const quotes = o.quotes.filter((q) => q.status !== 'Superseded');

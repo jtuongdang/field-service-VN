@@ -11,12 +11,24 @@ const IDENTITY = 'fsvn.identity';
 /** Thời gian được mở dữ liệu đã tải khi mất mạng, tính từ lần xác thực gần nhất. */
 export const OFFLINE_WINDOW_MS = 16 * 3600_000;
 
+/** Hủy khi hết giờ hoặc khi nơi gọi yêu cầu. Không dùng AbortSignal.any vì Safari trước 17.4 và Chrome trước 116 chưa có. */
+function limit(timeout: number, cancel?: AbortSignal): AbortSignal {
+  const deadline = AbortSignal.timeout(timeout);
+  if (!cancel) return deadline;
+  const both = new AbortController();
+  for (const s of [cancel, deadline]) {
+    if (s.aborted) both.abort(s.reason);
+    else s.addEventListener('abort', () => both.abort(s.reason), { once: true, signal: both.signal });
+  }
+  return both.signal;
+}
+
 export async function call<T>(method: string, path: string, body?: unknown, timeout = 30_000, cancel?: AbortSignal): Promise<T> {
   let r: Response;
-  const deadline = AbortSignal.timeout(timeout);
+  const signal = limit(timeout, cancel);
   try {
     r = await fetch('/api/v1' + path, {
-      method, credentials: 'same-origin', cache: 'no-store', signal: cancel ? AbortSignal.any([cancel, deadline]) : deadline,
+      method, credentials: 'same-origin', cache: 'no-store', signal,
       headers: { ...(csrf ? { 'X-CSRF-Token': csrf } : {}), ...(body instanceof ArrayBuffer ? { 'Content-Type': 'application/octet-stream' } : body !== undefined ? { 'Content-Type': 'application/json' } : {}) },
       body: body === undefined ? undefined : body instanceof ArrayBuffer ? body : JSON.stringify(body),
     });

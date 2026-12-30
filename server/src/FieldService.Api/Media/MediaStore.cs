@@ -91,7 +91,8 @@ public sealed class MediaStore
     private readonly Unit _u;
     private readonly WorkOrders _orders;
     private readonly MediaOptions _opt;
-    public MediaStore(Unit u, WorkOrders orders, MediaOptions opt) { _u = u; _orders = orders; _opt = opt; }
+    private readonly ILogger<MediaStore> _log;
+    public MediaStore(Unit u, WorkOrders orders, MediaOptions opt, ILogger<MediaStore> log) { _u = u; _orders = orders; _opt = opt; _log = log; }
 
     private string PathOf(Guid tenant, Guid id, string suffix = "") => Path.Combine(_opt.Root, tenant.ToString("N"), id.ToString("N") + suffix);
 
@@ -224,36 +225,45 @@ public sealed class MediaStore
                      where cap.AudioAttachmentId != null && run.DraftJson != null
                          && Regex.IsMatch(run.DraftJson, @"""kind""\s*:\s*""transcript""")
                      select new { run.TenantId, cap.AudioAttachmentId };
-        var due = await _u.Db.Attachments.Where(x => x.PurgeAfter <= DateTimeOffset.UtcNow &&
-            (x.Status != MediaStatus.Purged || legacy.Any(r => r.TenantId == x.TenantId && r.AudioAttachmentId == x.Id)))
-            .OrderBy(x => x.PurgeAfter).Take(100).Select(x => new { x.TenantId, x.Id }).ToListAsync(ct);
+        var due = _u.Db.Attachments.Where(x => x.PurgeAfter <= DateTimeOffset.UtcNow &&
+            (x.Status != MediaStatus.Purged || legacy.Any(r => r.TenantId == x.TenantId && r.AudioAttachmentId == x.Id)));
         var purged = 0;
-        foreach (var group in due.GroupBy(x => x.TenantId))
+        // Mỗi doanh nghiệp có lô và giao dịch riêng. Một nơi lỗi thì ghi nhật ký và thử lại lượt sau, không chặn nơi khác.
+        foreach (var tenant in await due.Select(x => x.TenantId).Distinct().ToListAsync(ct))
         {
-            var tenant = group.Key;
-            var ids = group.Select(x => x.Id).ToArray();
-            purged += await _u.Run(new Actor(tenant, Guid.Empty, Role.Owner, "worker"), async () =>
+            try
             {
-                var files = await _u.Db.Attachments.Where(x => x.TenantId == tenant && ids.Contains(x.Id) && x.PurgeAfter <= _u.Now).ToListAsync(ct);
-                var pending = files.Where(x => x.Status != MediaStatus.Purged).ToList();
-                foreach (var m in pending)
-                {
-                    File.Delete(PathOf(tenant, m.Id));
-                    File.Delete(PathOf(tenant, m.Id, ".upload"));
-                    m.Status = MediaStatus.Purged;
-                    _u.Touch(m.WorkOrderId);
-                }
-                var removed = files.Select(x => (Guid?)x.Id).ToArray();
-                var runs = await _u.Db.ExtractionRuns.Where(r => r.TenantId == tenant
-                    && _u.Db.CaptureBundles.Any(c => c.TenantId == r.TenantId && c.Id == r.CaptureId && removed.Contains(c.AudioAttachmentId))).ToListAsync(ct);
-                foreach (var run in runs)
-                {
-                    Captures.RemoveAudioEvidence(run);
-                    _u.Touch(run.WorkOrderId);
-                }
-                return pending.Count;
-            }, ct);
+                var ids = await due.Where(x => x.TenantId == tenant).OrderBy(x => x.PurgeAfter).Take(100).Select(x => x.Id).ToListAsync(ct);
+                purged += await PurgeTenant(tenant, ids, ct);
+            }
+            catch (Exception e) when (e is not OperationCanceledException) { _log.LogWarning("Chưa xóa được tệp tới hạn của {TenantId}: {Type}", tenant, e.GetType().Name); }
         }
         return purged;
     }
+
+    private Task<int> PurgeTenant(Guid tenant, List<Guid> ids, CancellationToken ct) => _u.Run(new Actor(tenant, Guid.Empty, Role.Owner, "worker"), async () =>
+    {
+        var files = await _u.Db.Attachments.Where(x => x.TenantId == tenant && ids.Contains(x.Id) && x.PurgeAfter <= _u.Now).ToListAsync(ct);
+        var pending = files.Where(x => x.Status != MediaStatus.Purged).ToList();
+        foreach (var m in pending)
+        {
+            // Đăng ký rồi hủy trước khi gửi thì chưa có gì trên đĩa. Tệp đã nhận mà mất cả thư mục là sự cố lưu trữ, phải để lỗi hiện ra.
+            if (m.Status != MediaStatus.Pending || Directory.Exists(Path.GetDirectoryName(PathOf(tenant, m.Id))))
+            {
+                File.Delete(PathOf(tenant, m.Id));
+                File.Delete(PathOf(tenant, m.Id, ".upload"));
+            }
+            m.Status = MediaStatus.Purged;
+            _u.Touch(m.WorkOrderId);
+        }
+        var removed = files.Select(x => (Guid?)x.Id).ToArray();
+        var runs = await _u.Db.ExtractionRuns.Where(r => r.TenantId == tenant
+            && _u.Db.CaptureBundles.Any(c => c.TenantId == r.TenantId && c.Id == r.CaptureId && removed.Contains(c.AudioAttachmentId))).ToListAsync(ct);
+        foreach (var run in runs)
+        {
+            Captures.RemoveAudioEvidence(run);
+            _u.Touch(run.WorkOrderId);
+        }
+        return pending.Count;
+    }, ct);
 }

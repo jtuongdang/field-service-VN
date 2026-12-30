@@ -136,12 +136,32 @@ export function ReviewDialog({ order, run, onClose }: { order: Order; run: Run; 
   const url = useFileUrl(audio?.id ?? null, audio?.status === 'Ready');
   const audioUrl = audio?.status === 'Purged' ? null : url;
   const imageUrl = useFileUrl(image?.id ?? null, image?.status === 'Ready');
-  const fields = [...FIELDS.map(([k]) => ({ kind: k as string, value: clean(v[k]) })), { kind: 'note', value: clean(note) }].filter((f) => f.value).map((f) => ({ ...f, noteId: crypto.randomUUID() }));
+  const fields = [...FIELDS.map(([k, d]) => ({ kind: k as string, value: clean(v[k]), suggestedFrom: run.draft?.[d]?.source.kind ?? 'none' })), { kind: 'note', value: clean(note), suggestedFrom: 'none' }]
+    .filter((f) => f.value).map((f) => ({ ...f, noteId: crypto.randomUUID() }));
+  const [saving, setSaving] = useState(false);
+  // Gợi ý có thể được duyệt ở máy khác khi đang gõ. Giữ phần đã gõ và cho lưu thành ghi nhận riêng.
+  const elsewhere = run.status === 'Reviewed' && !saving;
+  const typed = [...FIELDS.map(([k]) => ({ kind: k as string, value: clean(edits[k]) })), { kind: 'note', value: clean(note) }].filter((f) => f.value);
+  const review = async () => {
+    setSaving(true);
+    if (await saved(() => store.enqueue(order.id, 'extraction.review', { runId: run.id, workOrderId: order.id, fields }))) onClose();
+    else setSaving(false);
+  };
+  const keep = async () => {
+    setSaving(true);
+    for (const f of typed) {
+      if (!(await saved(() => store.enqueue(order.id, 'note.add', { id: crypto.randomUUID(), workOrderId: order.id, kind: f.kind, text: f.value })))) return setSaving(false);
+      // Bỏ phần đã lưu khỏi biểu mẫu để lần thử lại không ghi trùng.
+      if (f.kind === 'note') setNote(''); else setEdits((e) => ({ ...e, [f.kind]: '' }));
+    }
+    onClose();
+  };
   const wide = window.innerWidth >= 640;
   return (
-    <Dialog title="Duyệt gợi ý" onClose={onClose} large foot={<><label className="check grow"><input type="checkbox" checked={ok} onChange={(e) => setOk(e.target.checked)} /><span>Tôi đã đối chiếu từng trường với nguồn</span></label>
-      <button className="btn primary" disabled={!ok || fields.length === 0} onClick={async () => { if (await saved(() => store.enqueue(order.id, 'extraction.review', { runId: run.id, workOrderId: order.id, fields }))) onClose(); }}>Lưu vào phiếu</button></>}>
+    <Dialog title="Duyệt gợi ý" onClose={onClose} large foot={elsewhere ? <button className="btn primary" disabled={typed.length === 0} onClick={() => void keep()}>Lưu phần đã gõ thành ghi nhận</button> : <><label className="check grow"><input type="checkbox" checked={ok} onChange={(e) => setOk(e.target.checked)} /><span>Tôi đã đối chiếu từng trường với nguồn</span></label>
+      <button className="btn primary" disabled={!ok || fields.length === 0 || saving} onClick={() => void review()}>Lưu vào phiếu</button></>}>
       <div className="dlg-body stack">
+        {elsewhere && <p className="note bad" role="alert">Gợi ý này vừa được duyệt ở máy khác. {typed.length ? 'Phần bạn đã gõ vẫn còn dưới đây và có thể lưu thành ghi nhận riêng.' : 'Bạn chưa gõ gì thêm, có thể đóng.'}</p>}
         <p className="note wait">Gợi ý do phần mềm tạo ({run.provider} {run.providerVersion}). {run.isFixture && <strong>Đang dùng dữ liệu mẫu, không phải nội dung bản ghi thật. </strong>}Chỉ nội dung bạn duyệt mới vào phiếu.</p>
         {run.warnings.map((w) => <p key={w} className="note bad">{w}</p>)}
         {!wide && <div className="tabs" role="tablist"><button role="tab" aria-selected={tab === 'form'} onClick={() => setTab('form')}>Các trường</button><button role="tab" aria-selected={tab === 'src'} onClick={() => setTab('src')}>Nguồn</button></div>}

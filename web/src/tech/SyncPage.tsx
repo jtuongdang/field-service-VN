@@ -1,7 +1,7 @@
 import { useLiveQuery } from 'dexie-react-hooks';
 import { useEffect, useState, useSyncExternalStore } from 'react';
 import type { OutboxItem } from '../lib/db';
-import { bytes, CHECK, OP, stamp, time, WO } from '../ui/labels';
+import { bytes, CHECK, NOTE, OP, stamp, time, WO } from '../ui/labels';
 import { lastSync } from './TechApp';
 import { saved, useStore } from './store';
 
@@ -14,6 +14,7 @@ function mine(i: OutboxItem): string {
     case 'wo.complete': return p.summary;
     case 'wo.wait': case 'wo.amend': return p.reason;
     case 'acceptance.record': return `${p.decision === 'accept' ? 'Đồng ý' : 'Từ chối'}, ${p.signerName}`;
+    case 'extraction.review': return (p.fields as { kind: string; value: string }[]).map((f) => `${NOTE[f.kind] ?? f.kind}: ${f.value}`).join('; ');
     case 'media': return `${p.caption ?? 'Tệp'} (${bytes(p.size)})`;
     default: return `Ghi lúc ${time(i.capturedAt)}`;
   }

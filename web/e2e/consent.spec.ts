@@ -117,3 +117,67 @@ test('rút đồng ý hủy PUT đang chờ và máy chủ từ chối dữ li�
   expect(sql(`select kind from attachments where work_order_id='${id}' and status='Ready'`)).toBe('nameplate');
   expect(sql(`select count(*) from capture_bundles where work_order_id='${id}' and audio_attachment_id is not null`)).toBe('0');
 });
+
+/** Ghi âm rồi chờ máy chủ tạo gợi ý từ dữ liệu mẫu. */
+async function suggested(t: Page) {
+  await selectAudio(t);
+  await t.getByRole('button', { name: 'Lưu bản ghi' }).click();
+  const card = t.getByRole('button', { name: /Có gợi ý cần duyệt/ });
+  await expect(async () => { await t.evaluate(() => window.dispatchEvent(new Event('online'))); await expect(card).toBeVisible({ timeout: 1500 }); }).toPass({ timeout: 25_000 });
+  return card;
+}
+
+test('rút đồng ý khi mất mạng ẩn ngay bản chép lời và gợi ý đang chờ duyệt', async ({ browser }) => {
+  const o = (await login(browser, 'dieu.phoi')).page;
+  const title = 'Rút đồng ý khi còn gợi ý';
+  const { id } = await assigned(o, title);
+  const { page: t, ctx } = await login(browser, 'ky.thuat1', true);
+  await openJob(t, title);
+  await started(t);
+  const card = await suggested(t);
+  await ctx.setOffline(true);
+  t.once('dialog', (d) => void d.accept());
+  await t.getByRole('button', { name: 'Rút đồng ý' }).click();
+  await expect(card).toHaveCount(0);
+  await t.getByRole('button', { name: /Bản ghi cần nhập tay/ }).click();
+  const dialog = t.getByRole('dialog', { name: 'Duyệt gợi ý' });
+  await expect(dialog.getByLabel('Triệu chứng')).toHaveValue('');
+  await expect(dialog.getByText(/Trích:/)).toHaveCount(0);
+  await dialog.getByRole('tab', { name: 'Nguồn' }).click();
+  await expect(dialog.getByText('Không có nguồn để xem lại.')).toBeVisible();
+  await dialog.getByRole('tab', { name: 'Các trường' }).click();
+  await dialog.getByLabel('Triệu chứng').fill('Tự kiểm tra thấy rung');
+  await dialog.getByRole('checkbox').check();
+  await dialog.getByRole('button', { name: 'Lưu vào phiếu' }).click();
+  await ctx.setOffline(false);
+  await sync(t);
+  expect(sql(`select source || '|' || text from field_evidence where work_order_id='${id}'`)).toBe('manual|Tự kiểm tra thấy rung');
+});
+
+test('gợi ý được duyệt ở máy khác thì phần đang gõ vẫn còn và lưu được', async ({ browser }) => {
+  const o = (await login(browser, 'dieu.phoi')).page;
+  const title = 'Duyệt gợi ý trên hai máy';
+  const { id } = await assigned(o, title);
+  const { page: a } = await login(browser, 'ky.thuat1', true);
+  await openJob(a, title);
+  await started(a);
+  const card = await suggested(a);
+  const { page: b } = await login(browser, 'ky.thuat1', true);
+  await openJob(b, title);
+  await b.getByRole('button', { name: /Có gợi ý cần duyệt/ }).click();
+  const dialog = b.getByRole('dialog', { name: 'Duyệt gợi ý' });
+  await dialog.getByLabel('Ghi chú thêm').fill('Đệm chân máy đã mòn');
+
+  await card.click();
+  await a.getByRole('checkbox').check();
+  await a.getByRole('button', { name: 'Lưu vào phiếu' }).click();
+  await sync(a);
+
+  await expect(async () => { await b.evaluate(() => window.dispatchEvent(new Event('online'))); await expect(dialog.getByText('vừa được duyệt ở máy khác')).toBeVisible({ timeout: 1500 }); }).toPass({ timeout: 20_000 });
+  await expect(dialog.getByLabel('Ghi chú thêm')).toHaveValue('Đệm chân máy đã mòn');
+  await dialog.getByRole('button', { name: 'Lưu phần đã gõ thành ghi nhận' }).click();
+  await expect(b.getByRole('dialog')).toHaveCount(0);
+  await sync(b);
+  expect(sql(`select source from field_evidence where work_order_id='${id}' and text='Đệm chân máy đã mòn'`)).toBe('manual');
+  expect(sql(`select count(*) from field_evidence where work_order_id='${id}' and source='ai-reviewed'`)).toBe('2');
+});
