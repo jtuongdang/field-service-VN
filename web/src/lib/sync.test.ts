@@ -57,7 +57,7 @@ class FakeServer {
 let server: FakeServer; let store: FieldStore;
 const id = order().id;
 const start = () => store.enqueue(id, 'wo.start', { workOrderId: id, visitId: crypto.randomUUID() });
-const note = (text = 'rung nhẹ') => store.enqueue(id, 'note.add', { id: crypto.randomUUID(), workOrderId: id, kind: 'symptom', text });
+const note = (text = 'rung nhẹ') => store.enqueue(id, 'note.add', { id: crypto.randomUUID(), workOrderId: id, kind: 'symptom', text, manualEntry: true });
 const settle = async () => { for (let i = 0; i < 4; i++) await store.sync(); };
 const box = async () => (await store.db.outbox.orderBy('seq').toArray());
 
@@ -268,6 +268,36 @@ describe('hàng đợi ngoại tuyến', () => {
     expect((await store.db.orders.get(id))!.order.runs.map((r) => r.transcript)).toEqual([null, 'nội dung b']);
     expect((await box()).map((i) => i.payload.runId ?? i.type)).toEqual(['b', 'consent.withdraw']);
     await expect(review('a')).rejects.toThrow('không còn khả dụng');
+  });
+
+  it('chặn ghi nhận cũ trước khi tải lại, giữ nhập tay mới và giải phóng phụ thuộc sau khi rút', async () => {
+    server.online = false;
+    const at = new Date().toISOString();
+    const cached = order({
+      consents: [{ id: 'c', purpose: 'audio', subjectName: 'KT', granted: true, noticeVersion: 'v1', recordedAt: at, withdrawnAt: null }],
+      attachments: [{ id: 'a', kind: 'audio', mime: 'audio/wav', size: 8, sha256: '', caption: null, inReport: false, consentId: 'c', status: 'Ready', rejectReason: null, capturedAt: at }],
+      runs: [{ id: 'r', captureId: 'k', workOrderId: id, audioAttachmentId: 'a', imageAttachmentId: null, manualText: null,
+        status: 'Reviewed', provider: 'test', providerVersion: '1', isFixture: true, transcript: 'máy rung', ocrText: null, warnings: [], createdAt: at, draft: null }],
+    });
+    await store.db.orders.put({ id, order: cached, revoked: 0 });
+    await store.db.set('bootstrapVersion', 5);
+    const old = await store.enqueue(id, 'note.add', { id: 'old', workOrderId: id, kind: 'symptom', text: 'máy rung.' });
+    await note('tự đo lại');
+    await store.enqueue(id, 'wo.complete', { workOrderId: id, summary: 'Xong' });
+    await settle();
+    expect((await store.view(id))?.notes.map((n) => n.text)).toEqual(['tự đo lại']);
+    server.order = { ...cached, consents: [{ ...cached.consents[0]!, withdrawnAt: at }] };
+    server.online = true;
+    server.bootstrapUnavailable = true;
+    await settle();
+    expect(server.pushes).toEqual([]);
+    server.bootstrapUnavailable = false;
+    await settle();
+    expect(server.applied).toEqual(['note.add', 'wo.complete']);
+    expect(server.pushes[0][0].payload.text).toBe('tự đo lại');
+    expect(server.pushes[0][1].dependsOn).not.toContain(old);
+    expect(JSON.stringify(server.pushes)).not.toContain('máy rung');
+    expect(await box()).toEqual([]);
   });
 
   it.each(['tombstone', 'bootstrap', 'nâng cấp ngoại tuyến'])('dọn cả tệp lỗi và tệp mồ côi, không xóa ảnh và ghi chú (%s)', async (mode) => {

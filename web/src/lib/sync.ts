@@ -2,7 +2,7 @@ import { liveQuery } from 'dexie';
 import { ApiError, call, me, OfflineError, post } from './api';
 import { sha256 } from './canonical';
 import { dbName, FieldDb, type OutboxItem } from './db';
-import { apply, blocked, hideWithdrawnVoice, project, TRANSITIONS } from './project';
+import { apply, blocked, hideWithdrawnVoice, legacyNote, project, TRANSITIONS, unlinkedVoice } from './project';
 import type { Catalog, Identity, Order } from './types';
 
 interface PushResult { opId: string; status: string; code: string | null; message: string | null; detail: unknown; original: string | null }
@@ -10,7 +10,7 @@ interface PullResult { cursor: string; hasMore?: boolean; catalog: Catalog | nul
 interface FileMeta { kind: string; mime: string; caption: string | null; inReport: boolean; consentId: string | null }
 export interface SyncState { phase: 'idle' | 'syncing' | 'offline' | 'login' | 'error'; message: string | null; lastAt: number | null }
 
-interface ReviewField { kind: string; suggestedFrom?: string }
+interface ReviewField { kind: string; suggestedFrom?: string; noteId: string; value: string }
 const independentField = (f: ReviewField) => f.suggestedFrom === 'none' || f.suggestedFrom === 'manual'
   || f.suggestedFrom === 'imageOcr' || (f.suggestedFrom == null && f.kind === 'note');
 export const audioRejected = (i: OutboxItem) => i.error?.code === 'audio_unavailable'
@@ -18,7 +18,7 @@ export const audioRejected = (i: OutboxItem) => i.error?.code === 'audio_unavail
 
 const uid = () => crypto.randomUUID();
 const BATCH = 40;
-const BOOTSTRAP_VERSION = 5; // Làm sạch cả phiếu đã bị gỡ nhưng còn mục cần xử lý trên máy cũ.
+const BOOTSTRAP_VERSION = 6; // Làm sạch cả phiếu đã bị gỡ nhưng còn mục cần xử lý trên máy cũ.
 
 /** Kho dữ liệu trên máy và bộ đồng bộ cho một tài khoản. */
 export class FieldStore {
@@ -86,7 +86,8 @@ export class FieldStore {
       if (type === 'extraction.review' && !(payload.fields as ReviewField[]).every(independentField)) {
         // Hộp thoại ở một tab khác có thể chưa kịp cập nhật sau khi rút.
         const run = s.order.runs.find((r) => r.id === payload.runId);
-        if (s.revoked || !run || s.order.attachments.some((a) => a.id === run.audioAttachmentId && a.status === 'Purged'))
+        const audio = s.order.attachments.find((a) => a.id === run?.audioAttachmentId);
+        if (s.revoked || !run || (run.audioAttachmentId && (!audio || audio.status === 'Purged')))
           throw new Error('Bản ghi không còn khả dụng. Hãy kiểm tra lại các trường.');
       }
       const op = await this.queueOp(s.order, items, type, payload);
@@ -160,6 +161,8 @@ export class FieldStore {
     const rejected = items.filter(audioRejected);
     const runs = new Set(rejected.filter((i) => i.type === 'extraction.review').map((i) => i.payload.runId));
     const audio = new Set<string>();
+    if (order && (withdrawals.length || order.consents.some((c) => c.withdrawnAt && c.purpose === 'audio')))
+      for (const key of unlinkedVoice(order)) audio.add(key);
     for (const r of order?.runs ?? []) if (r.audioAttachmentId && runs.has(r.id)) audio.add(r.audioAttachmentId);
     for (const a of order?.attachments ?? [])
       if (a.kind === 'audio' && (archived || a.status === 'Purged' || consents.has(a.consentId))) audio.add(a.id);
@@ -180,6 +183,16 @@ export class FieldStore {
       if (archived && i.type === 'consent.record' && i.payload.purpose === 'audio' && !consents.has(i.payload.id)) removed.add(i.id);
     }
 
+    // Không còn mã lượt hay nguồn trên note.add cũ. Chỉ loại trường mơ hồ nếu
+    // phiếu có lượt dùng âm thanh đã thu hồi, hoặc máy chủ xác nhận rủi ro này.
+    const affected = order ? order.runs.some((r) => r.audioAttachmentId && (archived || runs.has(r.id))) : archived;
+    for (const i of items) {
+      if (!legacyNote(i) || (!affected && i.error?.code !== 'legacy_voice_unverified')) continue;
+      removed.add(i.id);
+      if (i.status !== 'applied' && !order?.notes.some((n) => n.id === i.payload.id))
+        await this.db.set('removedLegacyNote', true);
+    }
+
     let removedReview = false;
     const replacements = new Map<string, string>();
     for (const i of items) {
@@ -187,6 +200,13 @@ export class FieldStore {
       const run = order?.runs.find((r) => r.id === i.payload.runId);
       if (run && !run.audioAttachmentId && !audioRejected(i)) continue;
       const fields = i.payload.fields as ReviewField[];
+      // Bản trước có thể đã báo xung đột giả sau khi mất phản hồi.
+      // Chỉ giải phóng lệnh nếu từng ghi chú đã có đúng mã, loại và giá trị trên máy chủ.
+      if (run?.status === 'Reviewed' && fields.length && fields.every((f) =>
+        order?.notes.some((n) => n.id === f.noteId && n.kind === f.kind && n.text === f.value))) {
+        removed.add(i.id);
+        continue;
+      }
       const safe = fields.filter((f) => {
         if (independentField(f)) return true;
         // Máy cũ chưa gửi nguồn, chỉ giữ trường có thể đối chiếu với dự thảo còn lại.
@@ -236,14 +256,17 @@ export class FieldStore {
     const { files, outbox, orders } = this.db;
     return this.db.transaction('rw', files, outbox, orders, this.db.meta, async () => {
       const upgrade = await this.db.get('bootstrapVersion') !== BOOTSTRAP_VERSION;
-      const pending = await outbox.filter((i) => i.type === 'consent.withdraw' || audioRejected(i)).toArray();
+      const pending = await outbox.filter((i) => i.type === 'consent.withdraw' || audioRejected(i) || legacyNote(i)).toArray();
       const ids = new Set(pending.map((i) => i.workOrderId));
       if (upgrade) {
         const stale = await orders.filter((s) => !!s.revoked || s.order.consents.some((c) => c.withdrawnAt)).primaryKeys();
         for (const id of stale) ids.add(id);
       }
       for (const id of ids) await this.cleanAudio(id);
-      return pending.some((i) => i.type === 'consent.withdraw');
+      return {
+        withdrawing: pending.some((i) => i.type === 'consent.withdraw'),
+        legacy: pending.some((i) => legacyNote(i) && i.status !== 'applied' && i.status !== 'attention'),
+      };
     });
   }
 
@@ -322,16 +345,17 @@ export class FieldStore {
   private async round() {
     this.set({ phase: 'syncing', message: null });
     try {
-      const withdrawing = await this.repairQueuedWithdrawals();
+      const { withdrawing, legacy } = await this.repairQueuedWithdrawals();
       const m = await me();
       if (m.user.id !== this.who.userId || m.tenant.id !== this.who.tenantId) { this.set({ phase: 'login', message: 'Phiên hiện tại thuộc tài khoản khác. Dữ liệu chưa gửi vẫn được giữ.' }); return; }
       await this.ensureDevice();
       // Mục đang gửi dở trước khi tắt ứng dụng: gửi lại cùng mã, máy chủ sẽ nhận ra nếu đã xử lý.
       await this.db.outbox.where({ status: 'sending' }).modify({ status: 'pending' });
       // Bản cũ chưa lưu mã đồng ý của tệp đã tải. Lấy thông tin đó trước khi gửi lượt trích xuất còn chờ.
-      if (withdrawing && await this.db.get('bootstrapVersion') !== BOOTSTRAP_VERSION && await this.db.get('cursor')) {
-        // Chỉ gửi lệnh rút và lệnh ghi nhận tương ứng trước khi tải lại, kể cả khi bootstrap gặp lỗi.
-        await this.pushAll(true);
+      // Khi nâng cấp, máy khác có thể đã rút lúc máy này mất mạng.
+      // Không gửi nội dung từ phiên bản cũ trước khi xác minh lại các phiếu.
+      if (legacy || (await this.db.get('bootstrapVersion') !== BOOTSTRAP_VERSION && await this.db.get('cursor'))) {
+        if (withdrawing) await this.pushAll(true);
         await this.pullAll();
         await this.repairQueuedWithdrawals();
       }
@@ -405,7 +429,7 @@ export class FieldStore {
         for (const r of results) {
           const item = await this.db.outbox.where({ id: r.opId }).first();
           if (!item) continue;
-          if (r.code === 'audio_unavailable') rejected.add(item.workOrderId);
+          if (r.code === 'audio_unavailable' || r.code === 'legacy_voice_unverified') rejected.add(item.workOrderId);
           const status = r.status === 'duplicate' ? r.original! : r.status;
           if (status === 'applied') await this.db.outbox.update(item.seq!, { status: 'applied', appliedAt: Date.now(), error: null });
           else if (status === 'retryable' || r.code === 'dependency_failed') { await this.db.outbox.update(item.seq!, { status: 'pending' }); skip.add(item.id); retry ||= status === 'retryable'; }

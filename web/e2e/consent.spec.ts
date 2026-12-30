@@ -315,7 +315,7 @@ for (const skew of [-30_000, 0]) test(`từ chối gợi ý sau khi máy khác r
   await a.reload();
   await a.getByRole('navigation').getByRole('button', { name: /Đồng bộ/ }).click();
   await expect(a.getByRole('heading', { name: 'Đang chờ gửi' })).toBeVisible();
-  await expect(a.getByText(/Đã bỏ gợi ý chưa lưu/)).toBeVisible();
+  await expect(a.getByText(/Đã dọn gợi ý từ bản ghi/)).toBeVisible();
   await expect(a.getByText(symptom, { exact: false })).toHaveCount(0);
   await expect(a.getByText('Xuất ra tệp')).toHaveCount(0);
   await expect(a.getByText('Giữ bản của tôi')).toHaveCount(0);
@@ -380,4 +380,125 @@ test('phiếu bị gỡ sau khi máy khác rút xóa tệp ghi âm bị lỗi 41
   await ctx.setOffline(false);
   await page.evaluate(() => window.dispatchEvent(new Event('online')));
   await expect.poll(() => localData(page, id), { timeout: 12_000 }).toEqual({ snapshot: 'null', queue: [], bytes: [] });
+});
+
+/** Dựng đúng dữ liệu IndexedDB của ứng dụng trước khi có liên kết đồng ý
+ * hoặc trước khi "Lưu phần đã gõ" gửi kèm mã lượt và nguồn. */
+async function legacyCache(page: Page, id: string, mode: 'missingConsent' | 'keep') {
+  return page.evaluate(async ({ id, mode }) => {
+    const name = (await indexedDB.databases()).find((d) => d.name?.startsWith('fsvn-'))!.name!;
+    const db = await new Promise<IDBDatabase>((resolve, reject) => {
+      const req = indexedDB.open(name);
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+    const tx = db.transaction(['meta', 'orders', 'outbox'], 'readwrite');
+    const orders = tx.objectStore('orders');
+    const req = orders.get(id);
+    req.onsuccess = () => {
+      const stored = req.result;
+      if (mode === 'missingConsent') {
+        for (const a of stored.order.attachments) delete a.consentId;
+        orders.put(stored);
+        tx.objectStore('meta').delete('bootstrapVersion');
+      } else {
+        tx.objectStore('meta').put({ key: 'bootstrapVersion', value: 4 });
+        tx.objectStore('outbox').add({
+          id: crypto.randomUUID(), workOrderId: id, kind: 'op', type: 'note.add', status: 'pending',
+          capturedAt: new Date().toISOString(), after: [], attempts: 0, baseVersion: null, appliedAt: null, error: null,
+          payload: { workOrderId: id, id: crypto.randomUUID(), kind: 'symptom', text: stored.order.runs[0].draft.symptom.value + '.' },
+        });
+      }
+    };
+    await new Promise<void>((resolve, reject) => {
+      tx.oncomplete = () => resolve();
+      tx.onabort = () => reject(tx.error);
+    });
+    db.close();
+  }, { id, mode });
+}
+
+test('cache cũ thiếu mã đồng ý vẫn xóa bản chép lời khi rút và mở lại ngoại tuyến', async ({ browser }) => {
+  const { page, ctx, id } = await job(browser, 'Phiếu cũ thiếu mã đồng ý');
+  await suggested(page);
+  await page.evaluate(() => navigator.serviceWorker.ready);
+  await ctx.setOffline(true);
+  await legacyCache(page, id, 'missingConsent');
+  await page.reload();
+  await expect(page.getByRole('button', { name: /Có gợi ý cần duyệt/ })).toBeVisible();
+  page.once('dialog', (d) => void d.accept());
+  await page.getByRole('button', { name: 'Rút đồng ý' }).click();
+  await expect(page.getByText('bản ghi sẽ bị xóa')).toBeVisible();
+  await page.reload();
+  await expect(page.getByText('bản ghi sẽ bị xóa')).toBeVisible();
+  await expect(page.getByRole('button', { name: /Có gợi ý cần duyệt/ })).toHaveCount(0);
+  const { order } = JSON.parse((await localData(page, id)).snapshot);
+  expect(order.runs[0]).toMatchObject({ transcript: null, draft: null, review: null });
+  expect(order.consents[0].withdrawnAt).toBeTruthy();
+  await ctx.setOffline(false);
+  await sync(page);
+  expect(sql(`select withdrawn_at is not null from consents where work_order_id='${id}'`)).toBe('t');
+});
+
+test('nâng cấp không gửi ghi nhận cũ lấy từ giọng nói đã rút trên máy khác', async ({ browser }) => {
+  const title = 'Giữ phần đã gõ từ ứng dụng cũ';
+  const { page, ctx, id } = await job(browser, title);
+  await suggested(page);
+  await page.evaluate(() => navigator.serviceWorker.ready);
+  await ctx.setOffline(true);
+  const { page: b } = await login(browser, 'ky.thuat1', true);
+  await openJob(b, title);
+  await b.getByRole('button', { name: /Có gợi ý cần duyệt/ }).click();
+  const d = b.getByRole('dialog');
+  await d.getByLabel('Triệu chứng').fill('Máy B đã kiểm tra');
+  await d.getByRole('checkbox').check();
+  await d.getByRole('button', { name: 'Lưu vào phiếu' }).click();
+  await expect(d).toHaveCount(0);
+  await withdrawOnOtherDevice(b, id);
+  await legacyCache(page, id, 'keep');
+  await page.reload();
+  const sent: string[] = [];
+  page.on('request', (r) => {
+    if (r.url().endsWith('/sync/push')) sent.push(...r.postDataJSON().ops.map((op: { type: string }) => op.type));
+  });
+  await page.getByRole('navigation').getByRole('button', { name: /Đồng bộ/ }).click();
+  await expect(page.getByText(/chưa xác định nguồn/)).toBeVisible();
+  await ctx.setOffline(false);
+  await page.evaluate(() => window.dispatchEvent(new Event('online')));
+  await expect(page.getByText(/Đã bỏ ghi nhận cũ/)).toBeVisible();
+  expect(sent).not.toContain('note.add');
+  expect((await localData(page, id)).queue).toEqual([]);
+  expect(sql(`select count(*) from field_evidence where source='manual' and work_order_id='${id}'`)).toBe('0');
+});
+
+test('mất phản hồi duyệt rồi rút không gửi trùng ghi chú hoặc báo xung đột giả', async ({ browser }) => {
+  const { page, ctx, id } = await job(browser, 'Rút sau khi mất phản hồi duyệt');
+  await (await suggested(page)).click();
+  const d = page.getByRole('dialog');
+  await d.getByLabel('Ghi chú thêm').fill('Ghi tay đã tới máy chủ');
+  let applied = false;
+  await ctx.route('**/api/v1/sync/push', async (r) => {
+    if (!applied && r.request().postDataJSON().ops[0].type === 'extraction.review') {
+      const response = await r.fetch();
+      await ctx.setOffline(true);
+      applied = (await response.json()).results[0].status === 'applied';
+      return r.abort('connectionreset');
+    }
+    return r.continue();
+  });
+  await d.getByRole('checkbox').check();
+  await d.getByRole('button', { name: 'Lưu vào phiếu' }).click();
+  await expect.poll(() => applied).toBe(true);
+  page.once('dialog', (dlg) => void dlg.accept());
+  await page.getByRole('button', { name: 'Rút đồng ý' }).click();
+  await expect(page.getByText('bản ghi sẽ bị xóa')).toBeVisible();
+  await ctx.setOffline(false);
+  await page.evaluate(() => window.dispatchEvent(new Event('online')));
+  await expect.poll(async () => (await localData(page, id)).queue).toEqual([]);
+  await page.getByRole('navigation').getByRole('button', { name: /Đồng bộ/ }).click();
+  await expect(page.getByRole('heading', { name: 'Đang chờ gửi' })).toBeVisible();
+  await expect(page.getByText('Cần bạn xử lý')).toHaveCount(0);
+  expect(sql(`select withdrawn_at is not null from consents where work_order_id='${id}'`)).toBe('t');
+  expect(sql(`select text from field_evidence where work_order_id='${id}' and source='manual'`)).toBe('Ghi tay đã tới máy chủ');
+  expect(sql(`select count(*) from field_evidence where work_order_id='${id}' and source='ai-reviewed'`)).toBe('2');
 });

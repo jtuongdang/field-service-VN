@@ -1,5 +1,6 @@
 using System.Security.Cryptography;
 using System.Text.Json;
+using FieldService.Api.Domain;
 using FieldService.Api.Media;
 using FieldService.Api.Storage;
 using Microsoft.EntityFrameworkCore;
@@ -203,9 +204,118 @@ public class VoiceReviewTests : IClassFixture<Server>
     }
 
     [Fact]
+    public async Task Legacy_note_cannot_reintroduce_voice_but_explicit_manual_and_unrelated_notes_are_allowed()
+    {
+        var (tech, wo, consent, _, symptom) = await Drafted();
+        var second = await _s.Login("ky.thuat1");
+        await Voice.Withdraw(tech, wo, consent);
+        var legacy = Client.Op("note.add", wo, new { id = Guid.NewGuid(), workOrderId = wo, kind = "symptom", text = symptom + "." });
+        Assert.Equal("legacy_voice_unverified", Assert.Single(await second.Push(legacy)).GetProperty("code").GetString());
+        await second.Applied(
+            Client.Op("note.add", wo, new { id = Guid.NewGuid(), workOrderId = wo, kind = "symptom", text = "Tự đo lại", manualEntry = true }),
+            Client.Op("note.add", wo, new { id = Guid.NewGuid(), workOrderId = wo, kind = "diagnosis", text = "Đã kiểm tra" }));
+        Assert.Equal(new[] { "manual", "manual" }, await Sources(wo));
+    }
+
+    [Fact]
+    public async Task Redacted_retry_only_acknowledges_matching_notes_on_the_same_run()
+    {
+        var (tech, wo, consent, run, symptom) = await Drafted();
+        var noteId = Guid.NewGuid();
+        var manual = new { kind = "note", noteId, value = "Đã kiểm tra", suggestedFrom = "none" };
+        var speech = new { kind = "symptom", noteId = Guid.NewGuid(), value = symptom, suggestedFrom = "transcript" };
+        object ReviewWith(params object[] fields) => Client.Op("extraction.review", wo, new { runId = run, workOrderId = wo, fields });
+        await tech.Applied(ReviewWith(speech, manual));
+        await Voice.Withdraw(tech, wo, consent);
+        await tech.Applied(ReviewWith(manual));
+        var changed = manual with { value = "Nội dung khác" };
+        Assert.Equal("bad_status", Assert.Single(await tech.Push(ReviewWith(changed))).GetProperty("code").GetString());
+        Assert.Equal("audio_unavailable", Assert.Single(await tech.Push(ReviewWith(speech))).GetProperty("code").GetString());
+        Assert.Equal(2, (await Sources(wo)).Length);
+    }
+
+    [Fact]
     public async Task Unknown_suggestion_source_is_rejected()
     {
         var (tech, wo, _, run, symptom) = await Drafted();
         Assert.Equal("bad_source", Assert.Single(await tech.Push(Review(wo, run, symptom, "khac"))).GetProperty("code").GetString());
+    }
+}
+
+public class VoiceUploadTests : IClassFixture<Server>
+{
+    private readonly Server _s;
+    public VoiceUploadTests(Server s) => _s = s;
+
+    private async Task<(Client Tech, Guid Order, Guid Consent, Attachment File)> Pending()
+    {
+        var (tech, wo, consent) = await Voice.Consented(_s);
+        var id = Guid.NewGuid();
+        await tech.Ok("/media/init", new
+        {
+            id, workOrderId = wo, kind = "audio", mime = "audio/webm", size = 256 * 1024, sha256 = new string('0', 64),
+            caption = (string?)null, inReport = false, consentId = consent, capturedAt = DateTimeOffset.UtcNow,
+        });
+        return (tech, wo, consent, await _s.With(db => db.Attachments.SingleAsync(m => m.Id == id)));
+    }
+
+    private sealed class PausedUpload : MemoryStream
+    {
+        public TaskCompletionSource Waiting { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource Resume { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public int Reads { get; private set; }
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken ct = default)
+        {
+            if (++Reads == 1) return buffer.Length;
+            if (Reads > 2) return 0;
+            Waiting.SetResult();
+            await Resume.Task.WaitAsync(ct);
+            return buffer.Length;
+        }
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Other_device_withdraws_during_upload(bool stalled)
+    {
+        var (_, wo, consent, file) = await Pending();
+        var second = await _s.Login("ky.thuat1");
+        using var body = new PausedUpload();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        await using var scope = _s.Services.CreateAsyncScope();
+        var store = scope.ServiceProvider.GetRequiredService<MediaStore>();
+        var upload = store.Upload(new Actor(file.TenantId, file.ByUserId, Role.Technician, "KT"), file.Id, body, timeout.Token);
+        await body.Waiting.Task.WaitAsync(timeout.Token);
+        var folder = Path.Combine(_s.Home, "media", file.TenantId.ToString("N"));
+        Assert.Equal(128 * 1024, new FileInfo(Assert.Single(Directory.GetFiles(folder, $"{file.Id:N}.*.part"))).Length);
+        await Voice.Withdraw(second, wo, consent);
+        if (!stalled) body.Resume.SetResult();
+        var error = await Assert.ThrowsAsync<DomainException>(() => upload.WaitAsync(TimeSpan.FromSeconds(3)));
+        Assert.Equal("audio_unavailable", error.Code);
+        Assert.Equal(2, body.Reads);
+        Assert.Empty(Directory.GetFiles(folder, $"{file.Id:N}*"));
+    }
+
+    [Fact]
+    public async Task Purge_removes_interrupted_parts_even_after_purge_and_spares_other_uploads()
+    {
+        var (tech, wo, consent, file) = await Pending();
+        var other = (await Pending()).File;
+        var folder = Directory.CreateDirectory(Path.Combine(_s.Home, "media", file.TenantId.ToString("N"))).FullName;
+        string Part(Guid id) => Path.Combine(folder, $"{id:N}.{Guid.NewGuid():N}.part");
+        var orphan = Part(file.Id);
+        var active = Part(other.Id);
+        var unrelated = Path.Combine(folder, $"{file.Id:N}.other.part");
+        foreach (var path in new[] { orphan, active, unrelated }) await File.WriteAllBytesAsync(path, Voice.Webm);
+        await Voice.Withdraw(tech, wo, consent);
+        await Voice.Purge(_s);
+        Assert.False(File.Exists(orphan));
+        Assert.Equal(MediaStatus.Purged, await _s.With(db => db.Attachments.Where(m => m.Id == file.Id).Select(m => m.Status).SingleAsync()));
+        await File.WriteAllBytesAsync(orphan, Voice.Webm);
+        await Voice.Purge(_s);
+        Assert.False(File.Exists(orphan));
+        Assert.True(File.Exists(active));
+        Assert.True(File.Exists(unrelated));
     }
 }

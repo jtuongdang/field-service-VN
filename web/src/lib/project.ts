@@ -1,6 +1,17 @@
 import type { OutboxItem } from './db';
 import type { Attachment, ChecklistResult, Material, Observation, Order } from './types';
 
+/** Trước khi có manualEntry, màn hình giữ phần đã sửa cũng tạo note.add cho ba trường này. */
+export const legacyNote = (i: OutboxItem) => i.type === 'note.add' && i.payload.manualEntry !== true
+  && ['symptom', 'serial', 'errorCode'].includes(String(i.payload.kind));
+
+/** Phiếu cũ thiếu liên kết giữa tệp và đồng ý. Khi đã rút, phải đợi bản mới
+ * từ máy chủ trước khi hiển thị lại nguồn chưa xác định. */
+export function unlinkedVoice(o: Order): Set<string> {
+  const linked = new Set(o.attachments.filter((a) => a.kind === 'audio' && a.consentId).map((a) => a.id));
+  return new Set(o.runs.flatMap((r) => r.audioAttachmentId && !linked.has(r.audioAttachmentId) ? [r.audioAttachmentId] : []));
+}
+
 /** Các lệnh làm tăng phiên bản của phiếu. */
 export const TRANSITIONS = ['wo.start', 'wo.wait', 'wo.resume', 'wo.complete', 'wo.amend'];
 
@@ -20,6 +31,7 @@ export function apply(o: Order, i: OutboxItem): Order {
     case 'wo.amend':
       return { ...next, status: 'InProgress', snapshots: o.snapshots.map((s) => ({ ...s, status: 'Superseded' as const })) };
     case 'note.add':
+      if (legacyNote(i) && o.runs.some((r) => r.audioAttachmentId)) return o;
       return { ...next, notes: [...o.notes, { id: p.id, kind: p.kind, text: p.text, source: 'manual', localRecordedAt: i.capturedAt, receivedAt: null }] };
     case 'checklist.set': {
       const old = o.results.find((r) => r.itemKey === p.itemKey);
@@ -81,6 +93,8 @@ export function project(order: Order, items: OutboxItem[]): Order {
 export function hideWithdrawnVoice(o: Order, archived = false, unavailable: ReadonlySet<string> = new Set()): Order {
   const withdrawn = new Set(o.consents.filter((c) => c.withdrawnAt).map((c) => c.id));
   const voice = new Set(o.attachments.filter((a) => a.kind === 'audio' && (archived || a.status === 'Purged' || (a.consentId && withdrawn.has(a.consentId)))).map((a) => a.id));
+  if (o.consents.some((c) => c.purpose === 'audio' && c.withdrawnAt))
+    for (const id of unlinkedVoice(o)) voice.add(id);
   for (const id of unavailable) voice.add(id);
   if (!archived && !voice.size) return o;
   return {

@@ -186,7 +186,7 @@ function TypeDialog({ id, onClose }: { id: string; onClose: () => void }) {
   const [kind, setKind] = useState('symptom');
   const [text, setText, clear] = useDraft(`${id}:note`);
   return (
-    <Dialog title="Nhập tay" onClose={onClose} foot={<button className="btn primary" disabled={!clean(text)} onClick={async () => { if (await saved(() => store.enqueue(id, 'note.add', { id: crypto.randomUUID(), workOrderId: id, kind, text: clean(text) }))) { await clear(); onClose(); } }}>Lưu vào phiếu</button>}>
+    <Dialog title="Nhập tay" onClose={onClose} foot={<button className="btn primary" disabled={!clean(text)} onClick={async () => { if (await saved(() => store.enqueue(id, 'note.add', { id: crypto.randomUUID(), workOrderId: id, kind, text: clean(text), manualEntry: true }))) { await clear(); onClose(); } }}>Lưu vào phiếu</button>}>
       <div className="dlg-body stack">
         <Field label="Loại ghi nhận"><select value={kind} onChange={(e) => setKind(e.target.value)}>{['symptom', 'errorCode', 'diagnosis', 'action', 'serial', 'note'].map((k) => <option key={k} value={k}>{NOTE[k]}</option>)}</select></Field>
         <Field label="Nội dung" hint="Nội dung đang gõ được giữ lại nếu ứng dụng đóng."><textarea rows={5} maxLength={4000} value={text} onChange={(e) => setText(e.target.value)} autoFocus /></Field>

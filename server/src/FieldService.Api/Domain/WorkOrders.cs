@@ -12,7 +12,7 @@ public sealed record CreateOrder(Guid Id, Guid CustomerId, Guid SiteId, Guid? As
     string? SourceRef, ServiceKind ServiceKind, Coverage Coverage, DateTimeOffset? ScheduledStart, DateTimeOffset? ScheduledEnd);
 public sealed record AssignOrder(int BaseVersion, Guid? UserId, DateTimeOffset? ScheduledStart, DateTimeOffset? ScheduledEnd, string? OverrideReason);
 
-public sealed record NoteAdd(Guid Id, Guid WorkOrderId, string Kind, string Text);
+public sealed record NoteAdd(Guid Id, Guid WorkOrderId, string Kind, string Text, bool ManualEntry = false);
 public sealed record ChecklistSet(Guid WorkOrderId, string ItemKey, string State, string? Value, string? Note);
 public sealed record MaterialUse(Guid Id, Guid WorkOrderId, string Sku, string Name, string Unit, decimal Quantity);
 public sealed record MaterialReturn(Guid Id, Guid WorkOrderId, Guid ReversalOfId, decimal Quantity);
@@ -296,6 +296,14 @@ public sealed class WorkOrders
     {
         var wo = await LoadWorking(c.WorkOrderId);
         if (!NoteKinds.Contains(c.Kind)) throw DomainException.Invalid("bad_kind", "Loại ghi chú không hợp lệ.");
+        // Các bản cũ lưu phần sửa gợi ý thành note.add, thiếu cả nguồn lẫn mã lượt.
+        // Phân biệt với nhập tay mới và với các trường không có trong biểu mẫu gợi ý.
+        if (extractionId == null && !c.ManualEntry && c.Kind is "symptom" or "serial" or "errorCode"
+            && await Db.CaptureBundles.AnyAsync(cap => cap.TenantId == A.TenantId && cap.WorkOrderId == wo.Id && cap.AudioAttachmentId != null
+                && Db.Attachments.Any(m => m.TenantId == cap.TenantId && m.Id == cap.AudioAttachmentId
+                    && (m.Status == MediaStatus.Purged || m.PurgeAfter <= _u.Now ||
+                        Db.Consents.Any(k => k.TenantId == m.TenantId && k.Id == m.ConsentId && k.WithdrawnAt != null)))))
+            throw DomainException.Conflict("legacy_voice_unverified", "Không xác định được nguồn ghi nhận cũ. Hãy nhập lại từ nguồn còn sử dụng được.");
         var n = new FieldNote
         {
             TenantId = A.TenantId, Id = c.Id, WorkOrderId = wo.Id, Kind = c.Kind, Text = Clean.Required(c.Text, 4000, "Nội dung"), Source = source,

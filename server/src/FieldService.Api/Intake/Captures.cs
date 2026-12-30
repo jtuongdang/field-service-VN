@@ -118,6 +118,17 @@ public sealed class Captures
             }
             fields.Add((f, suggested));
         }
+        // Mất phản hồi rồi rút đồng ý: lệnh mới chỉ còn các trường độc lập.
+        // Mã ghi chú không đổi. Chỉ nhận lại nếu toàn bộ nội dung đã lưu khớp chính xác.
+        if (voiceClosed && run.Status == RunStatus.Reviewed && fields.Count > 0)
+        {
+            var ids = c.Fields.Select(f => f.NoteId).Distinct().ToArray();
+            var saved = await Db.FieldEvidence.Where(n => n.TenantId == A.TenantId && n.WorkOrderId == c.WorkOrderId
+                && n.ExtractionId == run.Id && n.ByUserId == A.UserId && ids.Contains(n.Id)).ToDictionaryAsync(n => n.Id);
+            if (saved.Count == fields.Count && c.Fields.All(f => saved.TryGetValue(f.NoteId, out var n)
+                && n.Kind == f.Kind && n.Text == Clean.Required(f.Value, 4000, "Nội dung")))
+                return run;
+        }
         if (!canReview) throw DomainException.Conflict("bad_status", "Gợi ý này đã được duyệt hoặc chưa xử lý xong.", new { serverStatus = run.Status });
 
         var log = new List<object>();

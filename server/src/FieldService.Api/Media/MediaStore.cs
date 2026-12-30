@@ -135,6 +135,30 @@ public sealed class MediaStore
         return new { c.Id, Status = MediaStatus.Pending, RejectReason = (string?)null };
     });
 
+    // Không giữ khóa DB trong khi chờ mạng. Kiểm tra cả khi luồng dừng giữa chừng,
+    // kể cả khi một tiến trình API khác nhận lệnh rút đồng ý.
+    private async Task<int> ReadAudio(Attachment m, Stream body, Memory<byte> buffer, CancellationToken ct)
+    {
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var read = body.ReadAtLeastAsync(buffer, buffer.Length, throwOnEndOfStream: false, stop.Token).AsTask();
+        try
+        {
+            while (!read.IsCompleted)
+            {
+                if (await Task.WhenAny(read, Task.Delay(250, stop.Token)) == read) break;
+                ct.ThrowIfCancellationRequested();
+                var current = await _u.Db.Attachments.AsNoTracking().SingleAsync(x => x.TenantId == m.TenantId && x.Id == m.Id, ct);
+                RequireAudioAvailable(current, DateTimeOffset.UtcNow);
+            }
+            return await read;
+        }
+        finally
+        {
+            await stop.CancelAsync();
+            await ((Task)read).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        }
+    }
+
     public async Task Upload(Actor a, Guid id, Stream body, CancellationToken ct)
     {
         var m = await _u.Db.Attachments.AsNoTracking().SingleOrDefaultAsync(x => x.TenantId == a.TenantId && x.Id == id, ct) ?? throw DomainException.NotFound("Không tìm thấy tệp.");
@@ -147,11 +171,26 @@ public sealed class MediaStore
         {
             await using (var f = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write))
             {
-                var buf = new byte[81920]; long total = 0; int n;
-                while ((n = await body.ReadAsync(buf, ct)) > 0)
+                var audio = m.Kind == "audio";
+                var buf = new byte[128 * 1024];
+                long total = 0;
+                while (true)
                 {
+                    int n = audio ? await ReadAudio(m, body, buf, ct) : await body.ReadAsync(buf, ct);
+                    if (n == 0) break;
                     if ((total += n) > m.Size) throw new DomainException(413, "too_large", "Tệp lớn hơn kích thước đã đăng ký.");
-                    await f.WriteAsync(buf.AsMemory(0, n), ct);
+                    if (!audio) { await f.WriteAsync(buf.AsMemory(0, n), ct); continue; }
+                    // Cùng khóa với WithdrawConsent. Không có lần ghi nào sau khi lệnh rút đã commit.
+                    var pending = await _u.Run(a, async () =>
+                    {
+                        var current = await _u.Db.Attachments.AsNoTracking().SingleAsync(x => x.TenantId == a.TenantId && x.Id == id, ct);
+                        RequireAudioAvailable(current, _u.Now);
+                        if (current.Status != MediaStatus.Pending) return false;
+                        await f.WriteAsync(buf.AsMemory(0, n), ct);
+                        await f.FlushAsync(ct);
+                        return true;
+                    }, ct);
+                    if (!pending) return;
                 }
                 f.Flush(true);
             }
@@ -238,7 +277,43 @@ public sealed class MediaStore
             }
             catch (Exception e) when (e is not OperationCanceledException) { _log.LogWarning("Chưa xóa được tệp tới hạn của {TenantId}: {Type}", tenant, e.GetType().Name); }
         }
+        await SweepParts(ct);
         return purged;
+    }
+
+    private static Guid? PartId(string path)
+    {
+        var parts = Path.GetFileName(path).Split('.');
+        return parts.Length == 3 && parts[2] == "part" && Guid.TryParseExact(parts[0], "N", out var id)
+            && Guid.TryParseExact(parts[1], "N", out _) ? id : null;
+    }
+
+    // Sau khi tiến trình bị dừng đột ngột, finally của Upload không chạy.
+    // Chỉ xử lý đúng mẫu tên do Upload tạo trong thư mục của từng doanh nghiệp.
+    private async Task SweepParts(CancellationToken ct)
+    {
+        if (!Directory.Exists(_opt.Root)) return;
+        var options = new EnumerationOptions { AttributesToSkip = FileAttributes.ReparsePoint };
+        foreach (var folder in Directory.EnumerateDirectories(_opt.Root, "*", options))
+        {
+            if (!Guid.TryParseExact(Path.GetFileName(folder), "N", out var tenant)) continue;
+            try
+            {
+                foreach (var path in Directory.EnumerateFiles(folder, "*.part", options))
+                {
+                    ct.ThrowIfCancellationRequested();
+                    if (PartId(path) is not Guid id) continue;
+                    if (File.GetLastWriteTimeUtc(path) < DateTime.UtcNow.AddHours(-1) ||
+                        !await _u.Db.Attachments.AnyAsync(x => x.TenantId == tenant && x.Id == id && x.Status == MediaStatus.Pending
+                            && (x.PurgeAfter == null || x.PurgeAfter > DateTimeOffset.UtcNow), ct))
+                        File.Delete(path);
+                }
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            {
+                _log.LogWarning("Chưa dọn được tệp tạm của {TenantId}: {Type}", tenant, e.GetType().Name);
+            }
+        }
     }
 
     private Task<int> PurgeTenant(Guid tenant, List<Guid> ids, CancellationToken ct) => _u.Run(new Actor(tenant, Guid.Empty, Role.Owner, "worker"), async () =>
@@ -252,6 +327,9 @@ public sealed class MediaStore
             {
                 File.Delete(PathOf(tenant, m.Id));
                 File.Delete(PathOf(tenant, m.Id, ".upload"));
+                var folder = Path.GetDirectoryName(PathOf(tenant, m.Id))!;
+                foreach (var part in Directory.EnumerateFiles(folder, $"{m.Id:N}.*.part"))
+                    if (PartId(part) == m.Id) File.Delete(part);
             }
             m.Status = MediaStatus.Purged;
             _u.Touch(m.WorkOrderId);
