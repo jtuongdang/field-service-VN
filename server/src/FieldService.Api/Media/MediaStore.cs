@@ -93,6 +93,12 @@ public sealed class MediaStore
 
     private string PathOf(Guid tenant, Guid id, string suffix = "") => Path.Combine(_opt.Root, tenant.ToString("N"), id.ToString("N") + suffix);
 
+    private static void RequireAudioAvailable(Attachment m, DateTimeOffset now)
+    {
+        if (m.Kind == "audio" && m.PurgeAfter <= now)
+            throw DomainException.Conflict("audio_unavailable", "Bản ghi âm đã hết hạn hoặc đã rút đồng ý.");
+    }
+
     public Task<object> Init(Actor a, MediaInit c) => _u.Run<object>(a, async () =>
     {
         var wo = await _orders.Load(c.WorkOrderId);
@@ -100,6 +106,7 @@ public sealed class MediaStore
         if (old != null)
         {
             if (old.WorkOrderId != wo.Id || old.Sha256 != c.Sha256 || old.Size != c.Size) throw DomainException.Conflict("media_reused", "Mã tệp đã dùng cho nội dung khác.");
+            if (old.Status != MediaStatus.Purged) RequireAudioAvailable(old, _u.Now);
             return new { old.Id, old.Status, old.RejectReason };
         }
         if (wo.Status is WoStatus.Closed or WoStatus.Canceled or WoStatus.New or WoStatus.Scheduled) throw DomainException.Conflict("bad_status", "Phiếu không nhận tệp ở trạng thái này.");
@@ -129,6 +136,7 @@ public sealed class MediaStore
     {
         var m = await _u.Db.Attachments.AsNoTracking().SingleOrDefaultAsync(x => x.TenantId == a.TenantId && x.Id == id, ct) ?? throw DomainException.NotFound("Không tìm thấy tệp.");
         if (m.ByUserId != a.UserId) throw DomainException.Forbidden();
+        if (m.Status != MediaStatus.Purged) RequireAudioAvailable(m, DateTimeOffset.UtcNow);
         if (m.Status != MediaStatus.Pending) return;
         Directory.CreateDirectory(Path.GetDirectoryName(PathOf(a.TenantId, id))!);
         var tmp = PathOf(a.TenantId, id, $".{Guid.NewGuid():N}.part");
@@ -144,7 +152,13 @@ public sealed class MediaStore
                 }
                 f.Flush(true);
             }
-            File.Move(tmp, PathOf(a.TenantId, id, ".upload"), true);
+            await _u.Run(a, async () =>
+            {
+                var current = await _u.Db.Attachments.SingleAsync(x => x.TenantId == a.TenantId && x.Id == id, ct);
+                RequireAudioAvailable(current, _u.Now);
+                if (current.Status == MediaStatus.Pending) File.Move(tmp, PathOf(a.TenantId, id, ".upload"), true);
+                return true;
+            }, ct);
         }
         finally { File.Delete(tmp); }
     }
@@ -154,6 +168,7 @@ public sealed class MediaStore
         var m = await _u.Db.Attachments.SingleOrDefaultAsync(x => x.TenantId == a.TenantId && x.Id == id) ?? throw DomainException.NotFound("Không tìm thấy tệp.");
         if (m.ByUserId != a.UserId) throw DomainException.Forbidden();
         await _orders.Load(m.WorkOrderId);
+        if (m.Status != MediaStatus.Purged) RequireAudioAvailable(m, _u.Now);
         if (m.Status != MediaStatus.Pending) return new { m.Id, m.Status, m.RejectReason };
         var up = PathOf(a.TenantId, id, ".upload");
         if (!File.Exists(up)) throw DomainException.Conflict("not_uploaded", "Tệp chưa tải lên xong.");
@@ -190,7 +205,9 @@ public sealed class MediaStore
         var m = await _u.Db.Attachments.AsNoTracking().SingleOrDefaultAsync(x => x.TenantId == a.TenantId && x.Id == id) ?? throw DomainException.NotFound("Không tìm thấy tệp.");
         var assignee = await _u.Db.WorkOrders.Where(x => x.TenantId == a.TenantId && x.Id == m.WorkOrderId).Select(x => x.AssigneeUserId).SingleAsync();
         if (!Can.SeeAll(a.Role) && assignee != a.UserId) throw DomainException.Forbidden("Phiếu không còn được giao cho bạn.");
-        if (m.Status != MediaStatus.Ready) throw DomainException.NotFound(m.Status == MediaStatus.Purged ? "Tệp đã xóa theo lịch lưu giữ hoặc yêu cầu của chủ thể dữ liệu." : "Tệp chưa sẵn sàng.");
+        if (m.Status == MediaStatus.Purged || (m.Kind == "audio" && m.PurgeAfter <= DateTimeOffset.UtcNow))
+            throw DomainException.NotFound("Tệp đã đến hạn xóa theo lịch lưu giữ hoặc yêu cầu của chủ thể dữ liệu.");
+        if (m.Status != MediaStatus.Ready) throw DomainException.NotFound("Tệp chưa sẵn sàng.");
         return (m, PathOf(a.TenantId, id));
     }
 
@@ -199,15 +216,30 @@ public sealed class MediaStore
 
     public async Task<int> Purge(CancellationToken ct)
     {
-        var due = await _u.Db.Attachments.Where(x => x.PurgeAfter != null && x.PurgeAfter <= DateTimeOffset.UtcNow && x.Status != MediaStatus.Purged).Take(100).ToListAsync(ct);
-        foreach (var m in due)
+        var due = await _u.Db.Attachments.Where(x => x.PurgeAfter <= DateTimeOffset.UtcNow && x.Status != MediaStatus.Purged)
+            .OrderBy(x => x.PurgeAfter).Take(100).Select(x => new { x.TenantId, x.Id }).ToListAsync(ct);
+        var purged = 0;
+        foreach (var group in due.GroupBy(x => x.TenantId))
         {
-            File.Delete(PathOf(m.TenantId, m.Id)); File.Delete(PathOf(m.TenantId, m.Id, ".upload"));
-            m.Status = MediaStatus.Purged;
-            foreach (var r in await _u.Db.ExtractionRuns.Where(r => r.TenantId == m.TenantId && r.WorkOrderId == m.WorkOrderId && _u.Db.CaptureBundles.Any(c => c.TenantId == r.TenantId && c.Id == r.CaptureId && c.AudioAttachmentId == m.Id)).ToListAsync(ct))
-                r.Transcript = null;
+            var tenant = group.Key;
+            var ids = group.Select(x => x.Id).ToArray();
+            purged += await _u.Run(new Actor(tenant, Guid.Empty, Role.Owner, "worker"), async () =>
+            {
+                var files = await _u.Db.Attachments.Where(x => x.TenantId == tenant && ids.Contains(x.Id) && x.PurgeAfter <= _u.Now && x.Status != MediaStatus.Purged).ToListAsync(ct);
+                foreach (var m in files)
+                {
+                    File.Delete(PathOf(tenant, m.Id));
+                    File.Delete(PathOf(tenant, m.Id, ".upload"));
+                    m.Status = MediaStatus.Purged;
+                    _u.Touch(m.WorkOrderId);
+                }
+                var removed = files.Select(x => (Guid?)x.Id).ToArray();
+                var runs = await _u.Db.ExtractionRuns.Where(r => r.TenantId == tenant
+                    && _u.Db.CaptureBundles.Any(c => c.TenantId == r.TenantId && c.Id == r.CaptureId && removed.Contains(c.AudioAttachmentId))).ToListAsync(ct);
+                foreach (var run in runs) run.Transcript = null;
+                return files.Count;
+            }, ct);
         }
-        if (due.Count > 0) await _u.Db.SaveChangesAsync(ct);
-        return due.Count;
+        return purged;
     }
 }

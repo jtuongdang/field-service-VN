@@ -55,26 +55,27 @@ export function SpeakDialog({ order, onClose }: { order: Order; onClose: () => v
     } catch (e) { setAsking(false); stop(); setError(micError(e)); }
   };
   const save = () => run(async () => {
-    const data = await clip!.blob.arrayBuffer(); const consentId = crypto.randomUUID();
-    const ok = await saved(async () => {
-      await store.enqueue(order.id, 'consent.record', { id: consentId, workOrderId: order.id, purpose: 'audio', noticeVersion: NOTICE, subjectName: clean(who), granted: true });
-      const audio = await store.addFile(order.id, data, { kind: 'audio', mime: (clip!.blob.type || 'audio/webm').split(';')[0]!, caption: null, inReport: false, consentId });
-      await store.enqueue(order.id, 'capture.submit', { captureId: crypto.randomUUID(), runId: crypto.randomUUID(), workOrderId: order.id, audioAttachmentId: audio, imageAttachmentId: null, manualText: null });
-    });
+    const subjectName = clean(who);
+    if (!agree || !clip || !subjectName) return;
+    const ok = await saved(async () => store.recordAudio(order.id, await clip.blob.arrayBuffer(), {
+      subjectName, noticeVersion: NOTICE, mime: (clip.blob.type || 'audio/webm').split(';')[0]!,
+    }));
     if (ok) onClose();
   });
+  const locked = !!rec || asking || busy;
+  const resetConsent = () => { setAgree(false); setClip(null); };
   return (
-    <Dialog title="Ghi âm" onClose={() => { if (rec?.state === 'recording') { rec.onstop = null; rec.stop(); } stop(); onClose(); }} foot={<button className="btn primary" disabled={!clip || busy} onClick={() => void save()}>Lưu bản ghi</button>}>
+    <Dialog title="Ghi âm" onClose={() => { if (rec?.state === 'recording') { rec.onstop = null; rec.stop(); } stop(); onClose(); }} foot={<button className="btn primary" disabled={!agree || !clip || !clean(who) || locked} onClick={() => void save()}>Lưu bản ghi</button>}>
       <div className="dlg-body stack">
         <div className="note"><strong>Trước khi ghi âm.</strong> Giọng nói là dữ liệu cá nhân. Bản ghi dùng để điền phiếu này, chỉ người trong đội được giao mới nghe được, và tự xóa sau 90 ngày. Bạn có thể rút đồng ý hoặc nhập tay thay cho ghi âm.</div>
-        <Field label="Người nói trong bản ghi"><input maxLength={160} value={who} onChange={(e) => setWho(e.target.value)} disabled={!!rec} /></Field>
-        <label className="check"><input type="checkbox" checked={agree} disabled={!!rec} onChange={(e) => setAgree(e.target.checked)} /><span>Người nói đồng ý ghi âm cho mục đích trên, và đã báo cho người xung quanh.</span></label>
-        {!rec && <button className="btn primary wide" style={{ minHeight: 64 }} disabled={!agree || !clean(who) || asking} onClick={() => void begin()}>{asking ? 'Đang chờ quyền dùng micro…' : clip ? 'Ghi lại từ đầu' : 'Bắt đầu ghi'}</button>}
+        <Field label="Người nói trong bản ghi"><input maxLength={160} value={who} onChange={(e) => { setWho(e.target.value); resetConsent(); }} disabled={locked} /></Field>
+        <label className="check"><input type="checkbox" checked={agree} disabled={locked} onChange={(e) => { if (e.target.checked) setAgree(true); else resetConsent(); }} /><span>Người nói đồng ý ghi âm cho mục đích trên, và đã báo cho người xung quanh.</span></label>
+        {!rec && <button className="btn primary wide" style={{ minHeight: 64 }} disabled={!agree || !clean(who) || locked} onClick={() => void begin()}>{asking ? 'Đang chờ quyền dùng micro…' : clip ? 'Ghi lại từ đầu' : 'Bắt đầu ghi'}</button>}
         {rec && <button className="btn danger wide" style={{ minHeight: 64 }} onClick={() => rec.stop()}>Dừng ghi ({secs} giây)</button>}
         {rec && <p className="soft">Tự dừng sau {MAX_SECONDS} giây. Nên nói mã máy, mã lỗi, hiện tượng.</p>}
         {clip && <div className="stack-s"><strong>Nghe lại trước khi lưu</strong><audio controls src={clip.url} style={{ width: '100%' }} /></div>}
         {error && <p className="note bad" role="alert">{error}</p>}
-        <label className="btn" aria-disabled={!agree}>Chọn tệp ghi âm<input className="sr" type="file" accept="audio/*" disabled={!agree || !!rec} onChange={(e) => { const f = e.target.files?.[0]; if (f) take(f); e.target.value = ''; }} /></label>
+        <label className="btn" aria-disabled={!agree || !clean(who) || locked}>Chọn tệp ghi âm<input className="sr" type="file" accept="audio/*" disabled={!agree || !clean(who) || locked} onChange={(e) => { const f = e.target.files?.[0]; if (f) take(f); e.target.value = ''; }} /></label>
       </div>
     </Dialog>
   );

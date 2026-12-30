@@ -10,6 +10,7 @@ const json = (b: unknown, status = 200) => new Response(JSON.stringify(b), { sta
 /** Máy chủ giả: nhớ opId, tăng phiên bản, có thể làm rơi ACK. */
 class FakeServer {
   order: Order = order(); seen = new Map<string, any>(); applied: string[] = []; online = true; dropAck = 0; rejectMedia = false; media = new Map<string, string>(); revoked = false; pushes: any[] = [];
+  bootstrapOrders: Order[] = [];
   fetch = async (url: string, init: RequestInit): Promise<Response> => {
     if (!this.online) throw new TypeError('offline');
     const path = url.replace('/api/v1', '');
@@ -29,7 +30,7 @@ class FakeServer {
     }
     if (path.endsWith('/content')) return new Response(null, { status: 204 });
     if (path.endsWith('/complete')) { this.media.set(path.split('/')[2]!, 'Ready'); return json({ status: 'Ready', rejectReason: null }); }
-    if (path.startsWith('/bootstrap')) return json({ cursor: 'c1', catalog: { materials: [] }, workOrders: this.revoked ? [] : [this.order] });
+    if (path.startsWith('/bootstrap')) return json({ cursor: 'c1', catalog: { materials: [] }, workOrders: this.revoked ? [] : [this.order, ...this.bootstrapOrders] });
     if (path.startsWith('/sync/pull')) return json({ cursor: 'c2', hasMore: false, catalog: null, workOrders: this.revoked ? [] : [this.order], tombstones: this.revoked ? [this.order.id] : [] });
     throw new Error(path);
   };
@@ -73,7 +74,7 @@ describe('hàng đợi ngoại tuyến', () => {
     await start(); await note();
     const file = await store.addFile(id, new Uint8Array([1, 2, 3]).buffer, { kind: 'photo', mime: 'image/jpeg', caption: null, inReport: true, consentId: null });
     await store.sync();
-    expect(store.state.phase).toBe('offline');
+    await vi.waitFor(() => expect(store.state.phase).toBe('offline'));
     store.db.close();
     store = new FieldStore(who); // mở lại ứng dụng
     const v = (await store.view(id))!;
@@ -144,5 +145,73 @@ describe('hàng đợi ngoại tuyến', () => {
     await store.enqueue(id, 'wo.complete', { workOrderId: id, summary: 'Xong' });
     const items = await box();
     expect(items[2]!.after).toEqual([items[0]!.id, items[1]!.id]); expect(items[2]!.baseVersion).toBe(3);
+  });
+
+  it('hủy bản ghi và lượt trích xuất trong hàng đợi cũ chứa lệnh rút đồng ý', async () => {
+    server.online = false;
+    const startId = await start();
+    await store.recordAudio(id, new ArrayBuffer(8), { mime: 'audio/wav', subjectName: 'KT', noticeVersion: 'v1' });
+    await settle();
+    const items = await box();
+    const consent = items.find((i) => i.type === 'consent.record')!;
+    const file = items.find((i) => i.kind === 'media')!;
+    await store.db.outbox.update(consent.seq!, { after: [startId] });
+    await store.db.outbox.update(file.seq!, { status: 'sending' });
+    await store.db.outbox.add({
+      id: crypto.randomUUID(), kind: 'op', workOrderId: id, type: 'consent.withdraw',
+      payload: { workOrderId: id, consentId: consent.payload.id }, baseVersion: null,
+      capturedAt: new Date().toISOString(), after: [startId, consent.id],
+      status: 'pending', attempts: 0, appliedAt: null, error: null,
+    });
+
+    server.order = { ...server.order, version: 5 };
+    server.online = true;
+    await settle();
+    expect(server.applied).toEqual(['consent.record', 'consent.withdraw']);
+    expect(server.media.size).toBe(0);
+    expect(await store.db.files.get(file.id)).toBeUndefined();
+    expect((await box()).map((i) => [i.type, i.status])).toEqual([['wo.start', 'attention']]);
+  });
+
+  it('tải lại phiếu từng bị bỏ sót khi nâng cấp lần tải dữ liệu đầu tiên', async () => {
+    server.online = false;
+    await note('giữ ghi chú chờ gửi');
+    await settle();
+    expect(await store.db.get('cursor')).toBe('c1');
+    await store.db.meta.delete('bootstrapVersion');
+    const missing = order({ id: crypto.randomUUID(), title: 'Phiếu cũ chưa tải' });
+    server.bootstrapOrders = [missing];
+    server.online = true;
+    await settle();
+
+    expect((await store.view(missing.id))?.title).toBe(missing.title);
+    expect((await store.view(id))?.notes[0]?.text).toBe('giữ ghi chú chờ gửi');
+    expect(await box()).toEqual([]);
+  });
+
+  it('khi nâng cấp, hủy lượt trích xuất chờ gửi của tệp đã tải xong và đã rút đồng ý', async () => {
+    const consentId = crypto.randomUUID(), audioId = crypto.randomUUID(), at = new Date().toISOString();
+    const audio = {
+      id: audioId, kind: 'audio', mime: 'audio/wav', size: 8, sha256: '', caption: null, inReport: false,
+      status: 'Ready' as const, rejectReason: null, capturedAt: at,
+    };
+    server.order = order({
+      consents: [{ id: consentId, purpose: 'audio', granted: true, subjectName: 'KT', noticeVersion: 'v1', recordedAt: at, withdrawnAt: null }],
+      attachments: [{ ...audio, consentId }],
+    });
+    server.online = false;
+    await store.db.orders.put({ id, order: { ...server.order, attachments: [audio] }, revoked: 0 });
+    await store.db.meta.delete('bootstrapVersion');
+    await store.enqueue(id, 'capture.submit', {
+      captureId: crypto.randomUUID(), runId: crypto.randomUUID(), workOrderId: id, audioAttachmentId: audioId, imageAttachmentId: null, manualText: null,
+    });
+    await store.enqueue(id, 'consent.withdraw', { workOrderId: id, consentId });
+    await settle();
+    expect((await box()).map((i) => i.type)).toEqual(['capture.submit', 'consent.withdraw']);
+
+    server.online = true;
+    await settle();
+    expect(server.applied).toEqual(['consent.withdraw']);
+    expect(await box()).toEqual([]);
   });
 });

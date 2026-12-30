@@ -1,5 +1,6 @@
 using System.Net;
 using System.Net.Http.Json;
+using System.Security.Cryptography;
 using System.Text.Json;
 using FieldService.Api.Storage;
 using Microsoft.EntityFrameworkCore;
@@ -111,6 +112,33 @@ public class SyncTests : IClassFixture<Server>
     }
 
     [Fact]
+    public async Task Bootstrap_returns_all_assigned_orders_beyond_two_hundred()
+    {
+        var t = await _s.Login("ky.thuat1");
+        var ids = Enumerable.Range(0, 205).Select(_ => Guid.NewGuid()).ToArray();
+        await _s.With(async db =>
+        {
+            var tenant = Seed.G("tenant-a");
+            var template = await db.ChecklistTemplates.FirstAsync(x => x.TenantId == tenant);
+            db.WorkOrders.AddRange(ids.Select((id, index) => new WorkOrder
+            {
+                TenantId = tenant, Id = id, Code = $"BOOT-{id:N}", Title = "Phiếu kiểm tra tải dữ liệu",
+                CustomerId = Demo.Customer, SiteId = Demo.Site, ChecklistTemplateId = template.Id,
+                ServiceKind = ServiceKind.Repair, Coverage = Coverage.Billable, Status = WoStatus.Assigned,
+                AssigneeUserId = index == ids.Length - 1 ? Demo.Tech2 : Demo.Tech1,
+                UpdatedAt = DateTimeOffset.UtcNow.AddDays(-index), CreatedAt = DateTimeOffset.UtcNow.AddDays(-ids.Length),
+            }));
+            return await db.SaveChangesAsync();
+        });
+
+        var (status, body) = await t.Get($"/bootstrap?deviceId={t.Device}");
+        Assert.Equal(HttpStatusCode.OK, status);
+        var visible = body.GetProperty("workOrders").EnumerateArray().Select(x => x.GetProperty("id").GetGuid()).ToHashSet();
+        Assert.All(ids[..^1], id => Assert.Contains(id, visible));
+        Assert.DoesNotContain(ids[^1], visible);
+    }
+
+    [Fact]
     public async Task Feed_order_is_stable_under_concurrent_writers()
     {
         var a = await _s.Login("dieu.phoi");
@@ -212,8 +240,32 @@ public class MediaTests : IClassFixture<Server>
         Assert.Equal(new[] { "ai-reviewed", "manual" }, await _s.With(db => db.FieldEvidence.Where(n => n.WorkOrderId == wo).OrderBy(n => n.Kind).Select(n => n.Source).ToArrayAsync()));
         Assert.Equal("conflict", (await t.Push(Client.Op("extraction.review", wo, review)))[0].GetProperty("status").GetString());
 
+        var pending = Guid.NewGuid();
+        var init = new { id = pending, workOrderId = wo, kind = "audio", mime = "audio/webm", size = webm.LongLength, sha256 = Convert.ToHexString(SHA256.HashData(webm)).ToLowerInvariant(), caption = (string?)null, inReport = false, consentId = consent, capturedAt = DateTimeOffset.UtcNow };
+        Assert.Equal("Pending", (await t.Ok("/media/init", init)).GetProperty("status").GetString());
         await t.Applied(Client.Op("consent.withdraw", wo, new { workOrderId = wo, consentId = consent }));
-        await using (var s = _s.Services.CreateAsyncScope()) Assert.Equal(1, await s.ServiceProvider.GetRequiredService<Api.Media.MediaStore>().Purge(default));
+        Assert.Equal(HttpStatusCode.NotFound, (await t.Get($"/media/{audio}")).Status);
+        Assert.Equal(HttpStatusCode.Conflict, (await t.Post("/media/init", init)).Status);
+        using var content = new ByteArrayContent(webm);
+        using var upload = await t.Http.PutAsync($"/api/v1/media/{pending}/content", content);
+        Assert.Equal(HttpStatusCode.Conflict, upload.StatusCode);
+        Assert.Equal(HttpStatusCode.Conflict, (await t.Post($"/media/{pending}/complete")).Status);
+        var rejected = await t.Push(Client.Op("capture.submit", wo, new { captureId = Guid.NewGuid(), runId = Guid.NewGuid(), workOrderId = wo, audioAttachmentId = audio, imageAttachmentId = (Guid?)null, manualText = (string?)null }));
+        Assert.Equal("media_not_ready", Assert.Single(rejected).GetProperty("code").GetString());
+
+        // Thiết bị đã nhận việc rút trước khi worker xóa tệp và bản chép lời.
+        var before = (await t.Get($"/bootstrap?deviceId={t.Device}")).Body;
+        var cached = before.GetProperty("workOrders").EnumerateArray().Single(w => w.GetProperty("id").GetGuid() == wo);
+        Assert.Equal(JsonValueKind.String, Assert.Single(cached.GetProperty("runs").EnumerateArray()).GetProperty("transcript").ValueKind);
+        var cursor = before.GetProperty("cursor").GetString();
+        await using (var s = _s.Services.CreateAsyncScope()) Assert.Equal(2, await s.ServiceProvider.GetRequiredService<Api.Media.MediaStore>().Purge(default));
+
+        var pull = (await t.Get($"/sync/pull?deviceId={t.Device}&cursor={cursor}")).Body;
+        var updated = Assert.Single(pull.GetProperty("workOrders").EnumerateArray());
+        Assert.Equal(JsonValueKind.Null, Assert.Single(updated.GetProperty("runs").EnumerateArray()).GetProperty("transcript").ValueKind);
+        var purged = updated.GetProperty("attachments").EnumerateArray().Single(m => m.GetProperty("id").GetGuid() == audio);
+        Assert.Equal("Purged", purged.GetProperty("status").GetString());
+        Assert.Equal(2, updated.GetProperty("notes").GetArrayLength());
         Assert.Equal(HttpStatusCode.NotFound, (await t.Get($"/media/{audio}")).Status);
         Assert.Empty(Directory.GetFiles(Path.Combine(_s.Home, "media"), audio.ToString("N") + "*", SearchOption.AllDirectories));
     }

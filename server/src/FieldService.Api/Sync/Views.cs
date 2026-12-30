@@ -78,7 +78,7 @@ public static class Views
                 results = Of(results, o.Id).Select(x => new { x.ItemKey, x.State, x.Value, x.Note, x.Version, by = users.GetValueOrDefault(x.ByUserId), x.RecordedAt }),
                 materials = Of(materials, o.Id).OrderBy(x => x.OccurredAt).Select(x => new { x.Id, x.Kind, x.ReversalOfId, x.Sku, x.Name, x.Unit, x.Quantity, x.OccurredAt }),
                 notes = Of(notes, o.Id).OrderBy(x => x.LocalRecordedAt).Select(x => new { x.Id, x.Kind, x.Text, x.Source, by = users.GetValueOrDefault(x.ByUserId), x.LocalRecordedAt, x.ReceivedAt }),
-                attachments = Of(media, o.Id).OrderBy(x => x.CapturedAt).Select(x => new { x.Id, x.Kind, x.Mime, x.Size, x.Sha256, x.Caption, x.InReport, x.Status, x.RejectReason, x.CapturedAt }),
+                attachments = Of(media, o.Id).OrderBy(x => x.CapturedAt).Select(x => new { x.Id, x.Kind, x.Mime, x.Size, x.Sha256, x.Caption, x.InReport, x.ConsentId, x.Status, x.RejectReason, x.CapturedAt }),
                 consents = Of(consents, o.Id).Select(x => new { x.Id, x.Purpose, x.SubjectName, x.Granted, x.NoticeVersion, x.RecordedAt, x.WithdrawnAt }),
                 visits = Of(visits, o.Id).OrderBy(x => x.StartedAt).Select(x => new { x.Id, x.StartedAt, x.EndedAt }),
                 runs = Of(runs, o.Id).OrderBy(x => x.CreatedAt).Select(x => RunView(x, caps.GetValueOrDefault(x.CaptureId))),

@@ -56,7 +56,7 @@ export function apply(o: Order, i: OutboxItem): Order {
         notes: [...o.notes, ...(p.fields as { noteId: string; kind: string; value: string }[]).map((f) => ({ id: f.noteId, kind: f.kind, text: f.value, source: 'ai-reviewed', localRecordedAt: i.capturedAt, receivedAt: null }))],
       };
     case 'media': {
-      const a: Attachment = { id: p.id, kind: p.kind, mime: p.mime, size: p.size, sha256: p.sha256, caption: p.caption, inReport: p.inReport, status: 'Local', rejectReason: null, capturedAt: p.capturedAt };
+      const a: Attachment = { id: p.id, kind: p.kind, mime: p.mime, size: p.size, sha256: p.sha256, caption: p.caption, inReport: p.inReport, consentId: p.consentId, status: 'Local', rejectReason: null, capturedAt: p.capturedAt };
       return { ...next, attachments: [...o.attachments.filter((x) => x.id !== a.id), a] };
     }
     default:

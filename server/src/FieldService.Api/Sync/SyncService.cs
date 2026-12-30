@@ -56,7 +56,7 @@ public sealed class SyncService
         var seq = await _db.Tenants.Where(x => x.Id == a.TenantId).Select(x => x.FeedSeq).SingleAsync(ct);
         var since = DateTimeOffset.UtcNow.AddDays(-7);
         var ids = await _db.WorkOrders.Where(x => x.TenantId == a.TenantId && (Can.SeeAll(a.Role) || x.AssigneeUserId == a.UserId)
-                && (!WorkOrders.Terminal.Contains(x.Status) || x.UpdatedAt > since)).OrderByDescending(x => x.UpdatedAt).Take(200).Select(x => x.Id).ToListAsync(ct);
+                && (!WorkOrders.Terminal.Contains(x.Status) || x.UpdatedAt > since)).Select(x => x.Id).ToListAsync(ct);
         return new { cursor = Cursor(a.TenantId, seq), serverTime = DateTimeOffset.UtcNow, catalog = await Views.Catalog(_db, a, ct), workOrders = await Views.Orders(_db, a, ids, ct) };
     }
 

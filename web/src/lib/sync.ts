@@ -7,10 +7,12 @@ import type { Catalog, Identity, Order } from './types';
 
 interface PushResult { opId: string; status: string; code: string | null; message: string | null; detail: unknown; original: string | null }
 interface PullResult { cursor: string; hasMore?: boolean; catalog: Catalog | null; workOrders: Order[]; tombstones?: string[] }
+interface FileMeta { kind: string; mime: string; caption: string | null; inReport: boolean; consentId: string | null }
 export interface SyncState { phase: 'idle' | 'syncing' | 'offline' | 'login' | 'error'; message: string | null; lastAt: number | null }
 
 const uid = () => crypto.randomUUID();
 const BATCH = 40;
+const BOOTSTRAP_VERSION = 2; // Tải lại một lần cho máy từng chỉ nhận tối đa 200 phiếu.
 
 /** Kho dữ liệu trên máy và bộ đồng bộ cho một tài khoản. */
 export class FieldStore {
@@ -51,6 +53,8 @@ export class FieldStore {
   /** Các mục phải tới máy chủ trước mục mới. */
   private static prior(items: OutboxItem[], type: string, payload: Record<string, unknown>): string[] {
     const open = items.filter((i) => i.status !== 'applied').sort((a, b) => a.seq! - b.seq!);
+    if (type === 'consent.record') return [];
+    if (type === 'consent.withdraw') return open.filter((i) => i.type === 'consent.record' && i.payload.id === payload.consentId).map((i) => i.id);
     if (['wo.complete', 'wo.amend', 'acceptance.record'].includes(type)) return open.map((i) => i.id);
     const need = new Set<string>();
     const gate = open.filter((i) => TRANSITIONS.includes(i.type)).at(-1);
@@ -69,31 +73,99 @@ export class FieldStore {
 
   /** Ghi thay đổi và lệnh gửi trong cùng một giao dịch. Chỉ trả về khi dữ liệu đã nằm trên máy. */
   async enqueue(workOrderId: string, type: string, payload: Record<string, unknown>): Promise<string> {
-    const id = uid();
-    await this.db.transaction('rw', this.db.orders, this.db.outbox, async () => {
+    const id = await this.db.transaction('rw', this.db.orders, this.db.outbox, this.db.files, async () => {
       const s = await this.db.orders.get(workOrderId);
       if (!s) throw new Error('Phiếu không có trên máy.');
-      const items = await this.db.outbox.where({ workOrderId }).toArray();
-      const o = project(s.order, items);
-      await this.db.outbox.add({
-        id, kind: 'op', workOrderId, type, payload, baseVersion: FieldStore.baseFor(o, type, payload), capturedAt: new Date().toISOString(), after: FieldStore.prior(items, type, payload),
-        status: 'pending', attempts: 0, appliedAt: null, error: null,
-      });
+      let items = await this.db.outbox.where({ workOrderId }).toArray();
+      if (type === 'consent.withdraw' && typeof payload.consentId === 'string') items = await this.cancelAudio(s.order, items, new Set([payload.consentId]));
+      return this.queueOp(s.order, items, type, payload);
     });
     void this.sync();
     return id;
   }
 
-  async addFile(workOrderId: string, data: ArrayBuffer, meta: { kind: string; mime: string; caption: string | null; inReport: boolean; consentId: string | null }): Promise<string> {
+  private async queueOp(order: Order, items: OutboxItem[], type: string, payload: Record<string, unknown>): Promise<string> {
     const id = uid();
-    const payload = { id, workOrderId, ...meta, size: data.byteLength, sha256: await sha256(data), capturedAt: new Date().toISOString() };
-    await this.db.transaction('rw', this.db.files, this.db.outbox, async () => {
+    const op: OutboxItem = {
+      id, kind: 'op', workOrderId: order.id, type, payload,
+      baseVersion: FieldStore.baseFor(project(order, items), type, payload), capturedAt: new Date().toISOString(), after: FieldStore.prior(items, type, payload),
+      status: 'pending', attempts: 0, appliedAt: null, error: null,
+    };
+    op.seq = await this.db.outbox.add(op);
+    items.push(op);
+    return id;
+  }
+
+  private async queueFile(workOrderId: string, items: OutboxItem[], data: ArrayBuffer, meta: FileMeta, hash: string): Promise<string> {
+    const id = uid(), capturedAt = new Date().toISOString();
+    const payload = { id, workOrderId, ...meta, size: data.byteLength, sha256: hash, capturedAt };
+    await this.db.files.add({ id, workOrderId, mime: meta.mime, data, createdAt: Date.now() });
+    const item: OutboxItem = {
+      id, kind: 'media', workOrderId, type: 'media', payload, baseVersion: null, capturedAt, after: FieldStore.prior(items, 'media', payload),
+      status: 'pending', attempts: 0, appliedAt: null, error: null,
+    };
+    item.seq = await this.db.outbox.add(item);
+    items.push(item);
+    return id;
+  }
+
+  async addFile(workOrderId: string, data: ArrayBuffer, meta: FileMeta): Promise<string> {
+    const hash = await sha256(data);
+    const id = await this.db.transaction('rw', this.db.files, this.db.outbox, async () => {
       const items = await this.db.outbox.where({ workOrderId }).toArray();
-      await this.db.files.add({ id, workOrderId, mime: meta.mime, data, createdAt: Date.now() });
-      await this.db.outbox.add({ id, kind: 'media', workOrderId, type: 'media', payload, baseVersion: null, capturedAt: payload.capturedAt, after: FieldStore.prior(items, 'media', payload), status: 'pending', attempts: 0, appliedAt: null, error: null });
+      return this.queueFile(workOrderId, items, data, meta, hash);
     });
     void this.sync();
     return id;
+  }
+
+  async recordAudio(workOrderId: string, data: ArrayBuffer, consent: { subjectName: string; noticeVersion: string; mime: string }) {
+    const consentId = uid(), hash = await sha256(data);
+    await this.db.transaction('rw', this.db.orders, this.db.files, this.db.outbox, async () => {
+      const s = await this.db.orders.get(workOrderId);
+      if (!s || s.revoked) throw new Error('Phiếu không còn được giao cho bạn.');
+      const items = await this.db.outbox.where({ workOrderId }).toArray();
+      await this.queueOp(s.order, items, 'consent.record', { id: consentId, workOrderId, purpose: 'audio', noticeVersion: consent.noticeVersion, subjectName: consent.subjectName, granted: true });
+      const audio = await this.queueFile(workOrderId, items, data, { kind: 'audio', mime: consent.mime, caption: null, inReport: false, consentId }, hash);
+      await this.queueOp(s.order, items, 'capture.submit', { captureId: uid(), runId: uid(), workOrderId, audioAttachmentId: audio, imageAttachmentId: null, manualText: null });
+    });
+    void this.sync();
+  }
+
+  /** Rút đồng ý và xóa bản ghi đang chờ gửi trong cùng giao dịch. Giữ lệnh ghi nhận đồng ý để máy chủ ghi nhận việc rút. */
+  private async cancelAudio(order: Order | undefined, items: OutboxItem[], consents: ReadonlySet<unknown>): Promise<OutboxItem[]> {
+    const audio = [
+      ...(order?.attachments ?? []).filter((a) => a.kind === 'audio' && consents.has(a.consentId)).map((a) => a.id),
+      ...items.filter((i) => i.kind === 'media' && i.payload.kind === 'audio' && consents.has(i.payload.consentId)).map((i) => i.id),
+    ];
+    const audioIds = new Set<unknown>(audio);
+    const canceled = items.filter((i) => audioIds.has(i.id) || (i.type === 'capture.submit' && audioIds.has(i.payload.audioAttachmentId)));
+    const removed = new Set(canceled.map((i) => i.id));
+    await this.db.outbox.bulkDelete(canceled.map((i) => i.seq!));
+    await this.db.files.bulkDelete(audio);
+    const remaining = items.filter((i) => !removed.has(i.id));
+    for (const i of remaining) {
+      let after = i.after.filter((id) => !removed.has(id));
+      if (consents.has(i.payload.consentId) && i.type === 'consent.withdraw') after = FieldStore.prior(remaining, i.type, i.payload);
+      if (i.type === 'consent.record' && consents.has(i.payload.id)) after = [];
+      if (after.length !== i.after.length || after.some((id, index) => id !== i.after[index])) {
+        await this.db.outbox.update(i.seq!, { after });
+        i.after = after;
+      }
+    }
+    return remaining;
+  }
+
+  private async repairQueuedWithdrawals() {
+    return this.db.transaction('rw', this.db.files, this.db.outbox, this.db.orders, async () => {
+      const withdrawals = await this.db.outbox.filter((i) => i.type === 'consent.withdraw' && typeof i.payload.consentId === 'string').toArray();
+      for (const id of new Set(withdrawals.map((i) => i.workOrderId))) {
+        const stored = await this.db.orders.get(id);
+        const items = await this.db.outbox.where({ workOrderId: id }).toArray();
+        await this.cancelAudio(stored?.order, items, new Set(withdrawals.filter((i) => i.workOrderId === id).map((i) => i.payload.consentId)));
+      }
+      return withdrawals.length > 0;
+    });
   }
 
   // ---- Xử lý mục bị từ chối ----
@@ -165,9 +237,15 @@ export class FieldStore {
   private async round() {
     this.set({ phase: 'syncing', message: null });
     try {
+      const withdrawing = await this.repairQueuedWithdrawals();
       const m = await me();
       if (m.user.id !== this.who.userId || m.tenant.id !== this.who.tenantId) { this.set({ phase: 'login', message: 'Phiên hiện tại thuộc tài khoản khác. Dữ liệu chưa gửi vẫn được giữ.' }); return; }
       await this.ensureDevice();
+      // Bản cũ chưa lưu mã đồng ý của tệp đã tải. Lấy thông tin đó trước khi gửi lượt trích xuất còn chờ.
+      if (withdrawing && await this.db.get('bootstrapVersion') !== BOOTSTRAP_VERSION && await this.db.get('cursor')) {
+        await this.pullAll();
+        await this.repairQueuedWithdrawals();
+      }
       // Mục đang gửi dở trước khi tắt ứng dụng: gửi lại cùng mã, máy chủ sẽ nhận ra nếu đã xử lý.
       await this.db.outbox.where({ status: 'sending' }).modify({ status: 'pending' });
       const retry = await this.pushAll();
@@ -215,8 +293,13 @@ export class FieldStore {
         continue;
       }
       const cut = ready.findIndex((i) => i.kind === 'media');
-      const batch = ready.slice(0, Math.min(BATCH, cut < 0 ? ready.length : cut));
-      await this.db.outbox.where('seq').anyOf(batch.map((i) => i.seq!)).modify((i) => { i.status = 'sending'; i.attempts++; });
+      const selected = ready.slice(0, Math.min(BATCH, cut < 0 ? ready.length : cut));
+      const batch = await this.db.transaction('rw', this.db.outbox, async () => {
+        const current = (await this.db.outbox.bulkGet(selected.map((i) => i.seq!))).filter((i): i is OutboxItem => i?.status === 'pending');
+        await this.db.outbox.bulkPut(current.map((i) => ({ ...i, status: 'sending', attempts: i.attempts + 1 })));
+        return current;
+      });
+      if (!batch.length) continue;
       const media = new Set(all.filter((i) => i.kind === 'media').map((i) => i.id));
       const open = new Set(all.map((i) => i.id));
       const { results } = await post<{ results: PushResult[] }>('/sync/push', {
@@ -236,16 +319,18 @@ export class FieldStore {
     }
   }
 
-  /** Trả về false khi nên thử lại sau. Tệp gốc chỉ bị xóa khỏi máy sau khi máy chủ xác nhận Ready. */
+  /** Trả về false khi nên thử lại sau. Kiểm tra lại hàng đợi giữa các bước tải tệp để xử lý việc rút đồng ý. */
   private async sendFile(i: OutboxItem): Promise<boolean> {
     const file = await this.db.files.get(i.id);
     const fail = (code: string, message: string) => this.db.outbox.update(i.seq!, { status: 'attention', error: { status: 'invalid', code, message, detail: null } });
     if (!file) { await fail('file_missing', 'Không còn tệp trên máy.'); return true; }
-    await this.db.outbox.update(i.seq!, { status: 'sending', attempts: i.attempts + 1 });
+    if (!(await this.db.outbox.update(i.seq!, { status: 'sending', attempts: i.attempts + 1 }))) return true;
     try {
       let r = await post<{ status: string; rejectReason: string | null }>('/media/init', i.payload);
       if (r.status === 'Pending') {
+        if (!(await this.db.outbox.get(i.seq!))) return true;
         await call('PUT', `/media/${i.id}/content`, file.data, 120_000);
+        if (!(await this.db.outbox.get(i.seq!))) return true;
         r = await post(`/media/${i.id}/complete`);
       }
       if (r.status === 'Ready' || r.status === 'Purged') await this.db.outbox.update(i.seq!, { status: 'applied', appliedAt: Date.now(), error: null });
@@ -262,7 +347,8 @@ export class FieldStore {
   private async pullAll() {
     const deviceId = await this.db.get<string>('deviceId');
     for (let more = true; more; ) {
-      const cursor = await this.db.get<string>('cursor');
+      const version = await this.db.get<number>('bootstrapVersion');
+      const cursor = version === BOOTSTRAP_VERSION ? await this.db.get<string>('cursor') : undefined;
       const from = Date.now();
       let r: PullResult;
       let full = !cursor;
@@ -286,13 +372,22 @@ export class FieldStore {
       await outbox.bulkDelete(done.map((i) => i.seq!));
       await files.bulkDelete(done.filter((i) => i.kind === 'media').map((i) => i.id));
       await orders.bulkPut(r.workOrders.map((o) => ({ id: o.id, order: o, revoked: 0 as const })));
-      const gone = full ? (await orders.toCollection().primaryKeys()).filter((id) => !r.workOrders.some((o) => o.id === id)) : (r.tombstones ?? []);
+      for (const order of r.workOrders) {
+        const withdrawn = order.consents.filter((c) => c.withdrawnAt).map((c) => c.id);
+        if (withdrawn.length) await this.cancelAudio(order, await outbox.where({ workOrderId: order.id }).toArray(), new Set(withdrawn));
+      }
+      let gone = r.tombstones ?? [];
+      if (full) {
+        const visible = new Set(r.workOrders.map((o) => o.id));
+        gone = (await orders.toCollection().primaryKeys()).filter((id) => !visible.has(id));
+      }
       for (const id of gone) {
         if (await outbox.where({ workOrderId: id }).count()) await orders.update(id, { revoked: 1 });
         else { await orders.delete(id); await files.where({ workOrderId: id }).delete(); }
       }
       if (r.catalog) await meta.put({ key: 'catalog', value: r.catalog });
       await meta.put({ key: 'cursor', value: r.cursor });
+      if (full) await meta.put({ key: 'bootstrapVersion', value: BOOTSTRAP_VERSION });
     });
   }
 

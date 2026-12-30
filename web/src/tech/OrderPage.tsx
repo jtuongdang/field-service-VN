@@ -2,14 +2,14 @@ import { useLiveQuery } from 'dexie-react-hooks';
 import { useState } from 'react';
 import { clean, decimal, parseMeasure } from '../lib/canonical';
 import { blocked } from '../lib/project';
-import type { Attachment, ChecklistItem, ChecklistResult, Order, Run } from '../lib/types';
+import type { Attachment, ChecklistItem, ChecklistResult, Order } from '../lib/types';
 import { Dialog, Field, PaperDialog, Tag, type PaperKind } from '../ui/kit';
 import { COVER, money, NOTE, qty, QUOTE, SERVICE, SNAP, stamp, time, window_, WO } from '../ui/labels';
 import { AcceptDialog } from './Accept';
 import { PhotoDialog, ReviewDialog, SpeakDialog } from './Capture';
 import { saved, useDraft, useFileUrl, useStore } from './store';
 
-type Open = null | 'speak' | 'photo' | 'type' | 'material' | 'wait' | 'safety' | 'complete' | 'accept' | 'amend' | { review: Run } | { quote: string } | { paper: PaperKind; id: string; title: string };
+type Open = null | 'speak' | 'photo' | 'type' | 'material' | 'wait' | 'safety' | 'complete' | 'accept' | 'amend' | { review: string } | { quote: string } | { paper: PaperKind; id: string; title: string };
 
 export function OrderPage({ id, back }: { id: string; back: () => void }) {
   const { store, me } = useStore();
@@ -27,6 +27,7 @@ export function OrderPage({ id, back }: { id: string; back: () => void }) {
   const waiting = (o.status === 'WaitingApproval' || o.status === 'WaitingParts') && !data.revoked;
   const missing = o.checklist.items.filter((i) => i.required && !o.results.some((r) => r.itemKey === i.key));
   const review = o.runs.filter((r) => ['NeedsReview', 'NeedsManual', 'Failed'].includes(r.status));
+  const reviewing = open && typeof open === 'object' && 'review' in open ? review.find((r) => r.id === open.review) : undefined;
   const processing = o.runs.filter((r) => ['Local', 'Queued', 'Running'].includes(r.status)).length;
   const snap = o.snapshots.filter((s) => s.status !== 'Superseded').at(-1);
   const quotes = o.quotes.filter((q) => q.status !== 'Superseded');
@@ -72,7 +73,7 @@ export function OrderPage({ id, back }: { id: string; back: () => void }) {
             <button onClick={() => setOpen('type')}><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden><path d="M4 20l1-5L16 4l4 4L9 19z" /></svg>Nhập tay</button>
           </div>
           {processing > 0 && <p className="note">{processing} bản ghi đang chờ xử lý gợi ý. Bạn có thể nhập tay ngay.</p>}
-          {review.map((r) => <button key={r.id} className="note wait row between" style={{ border: 0, minHeight: 48 }} onClick={() => setOpen({ review: r })}><strong>{r.status === 'NeedsReview' ? 'Có gợi ý cần duyệt' : 'Bản ghi cần nhập tay'}</strong><span>Mở</span></button>)}
+          {review.map((r) => <button key={r.id} className="note wait row between" style={{ border: 0, minHeight: 48 }} onClick={() => setOpen({ review: r.id })}><strong>{r.status === 'NeedsReview' ? 'Có gợi ý cần duyệt' : 'Bản ghi cần nhập tay'}</strong><span>Mở</span></button>)}
         </section>
       )}
 
@@ -139,7 +140,7 @@ export function OrderPage({ id, back }: { id: string; back: () => void }) {
       {open === 'safety' && <TextDialog title="Dừng vì an toàn" draft={`${id}:safety`} label="Mô tả nguy cơ" button="Dừng công việc" danger onClose={close} before={<p>Rời khỏi khu vực nguy hiểm trước. Sau khi dừng, chỉ điều phối hoặc chủ đội gỡ được.</p>} save={(t) => send('safety.set', { stop: true, note: t }, 'Đã ghi dừng an toàn trên máy')} />}
       {open === 'wait' && <WaitDialog onClose={close} save={(kind, reason) => send('wo.wait', { kind, reason })} />}
       {open === 'accept' && <AcceptDialog order={o} onClose={close} />}
-      {open && typeof open === 'object' && 'review' in open && <ReviewDialog order={o} run={open.review} onClose={close} />}
+      {reviewing && <ReviewDialog key={reviewing.id} order={o} run={reviewing} onClose={close} />}
       {open && typeof open === 'object' && 'quote' in open && <DecideDialog order={o} quoteId={open.quote} onClose={close} />}
       {open && typeof open === 'object' && 'paper' in open && <PaperDialog kind={open.paper} id={open.id} title={open.title} pdf={me?.features.pdf ?? true} onClose={close} />}
     </main>

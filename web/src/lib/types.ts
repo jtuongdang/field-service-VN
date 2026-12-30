@@ -10,7 +10,7 @@ export interface ChecklistItem { key: string; group: string; label: string; type
 export interface ChecklistResult { itemKey: string; state: 'ok' | 'issue' | 'na'; value: string | null; note: string | null; version: number; by?: string | null; recordedAt: string }
 export interface Material { id: string; kind: 'use' | 'return'; reversalOfId: string | null; sku: string; name: string; unit: string; quantity: number; occurredAt: string }
 export interface Note { id: string; kind: string; text: string; source: string; by?: string | null; localRecordedAt: string; receivedAt: string | null }
-export interface Attachment { id: string; kind: string; mime: string; size: number; sha256: string; caption: string | null; inReport: boolean; status: 'Pending' | 'Ready' | 'Rejected' | 'Purged' | 'Local'; rejectReason: string | null; capturedAt: string }
+export interface Attachment { id: string; kind: string; mime: string; size: number; sha256: string; caption: string | null; inReport: boolean; consentId?: string | null; status: 'Pending' | 'Ready' | 'Rejected' | 'Purged' | 'Local'; rejectReason: string | null; capturedAt: string }
 export interface Consent { id: string; purpose: string; subjectName: string; granted: boolean; noticeVersion: string; recordedAt: string; withdrawnAt: string | null }
 export interface QuoteLine { lineNo: number; kind: string; sku: string | null; description: string; unit: string; quantity: number; unitPrice: number; discountPercent: number; taxRate: number | null; amount: number }
 export interface Quote {

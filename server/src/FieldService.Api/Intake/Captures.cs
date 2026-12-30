@@ -27,7 +27,8 @@ public sealed class Captures
         var text = Clean.Text(c.ManualText, 4000, "Nội dung nhập tay");
         if (c.AudioAttachmentId == null && c.ImageAttachmentId == null && text == null) throw DomainException.Invalid("empty_capture", "Cần bản ghi âm, ảnh hoặc nội dung nhập tay.");
         foreach (var (id, audio) in new[] { (c.AudioAttachmentId, true), (c.ImageAttachmentId, false) })
-            if (id is Guid mid && !await Db.Attachments.AnyAsync(x => x.TenantId == A.TenantId && x.Id == mid && x.WorkOrderId == wo.Id && x.Status == MediaStatus.Ready && (x.Kind == "audio") == audio))
+            if (id is Guid mid && !await Db.Attachments.AnyAsync(x => x.TenantId == A.TenantId && x.Id == mid && x.WorkOrderId == wo.Id
+                && x.Status == MediaStatus.Ready && (x.Kind == "audio") == audio && (x.PurgeAfter == null || x.PurgeAfter > _u.Now)))
                 throw DomainException.Conflict("media_not_ready", "Tệp đính kèm chưa sẵn sàng.");
         Db.CaptureBundles.Add(new CaptureBundle { TenantId = A.TenantId, Id = c.CaptureId, WorkOrderId = wo.Id, AudioAttachmentId = c.AudioAttachmentId, ImageAttachmentId = c.ImageAttachmentId, ManualText = text, ByUserId = A.UserId, CreatedAt = _u.Now });
         var run = new ExtractionRun { TenantId = A.TenantId, Id = c.RunId, WorkOrderId = wo.Id, CaptureId = c.CaptureId, Status = RunStatus.Queued, Provider = _draft.Name, ProviderVersion = _draft.Version, CreatedAt = _u.Now };
@@ -79,6 +80,7 @@ public sealed class ExtractionProcessor
 
         var warnings = new List<string>();
         string? transcript = null, ocr = null, draftJson = null;
+        Guid? audioSource = null;
         var fixture = false;
         var status = RunStatus.NeedsManual;
         try
@@ -88,6 +90,7 @@ public sealed class ExtractionProcessor
             if (cap.ManualText != null) evidence.Add(new Evidence("manual", cap.Id, cap.ManualText));
             if (cap.AudioAttachmentId is Guid aid && await Input(run.TenantId, aid, ct) is MediaInput audio)
             {
+                audioSource = aid;
                 var r = await _speech.Transcribe(audio, ct);
                 transcript = r.Text; fixture |= _speech.IsFixture && r.Text != null;
                 if (r.Warning != null) warnings.Add(r.Warning);
@@ -118,6 +121,14 @@ public sealed class ExtractionProcessor
         await _u.Run(new Actor(run.TenantId, Guid.Empty, Role.Owner, "worker"), async () =>
         {
             var row = await _db.ExtractionRuns.SingleAsync(x => x.TenantId == run.TenantId && x.Id == run.Id, ct);
+            if (audioSource is Guid id && !await _db.Attachments.AnyAsync(x => x.TenantId == run.TenantId && x.Id == id
+                && x.Status == MediaStatus.Ready && (x.PurgeAfter == null || x.PurgeAfter > _u.Now), ct))
+            {
+                transcript = null;
+                draftJson = null;
+                status = RunStatus.NeedsManual;
+                warnings.Add("Bản ghi âm đã hết hạn hoặc đã rút đồng ý. Hãy nhập tay từ các nguồn còn lại.");
+            }
             row.Status = status; row.Transcript = transcript; row.OcrText = ocr; row.DraftJson = draftJson; row.IsFixture = fixture;
             row.WarningsJson = JsonSerializer.Serialize(warnings, Json.Web); row.FinishedAt = _u.Now; row.Provider = _draft.Name; row.ProviderVersion = _draft.Version;
             _u.Audit("extraction.finish", "extraction", row.Id, row.WorkOrderId, new { row.Status, row.Provider, row.ProviderVersion, row.IsFixture });
@@ -129,7 +140,9 @@ public sealed class ExtractionProcessor
 
     private async Task<MediaInput?> Input(Guid tenant, Guid id, CancellationToken ct)
     {
-        var m = await _db.Attachments.AsNoTracking().SingleOrDefaultAsync(x => x.TenantId == tenant && x.Id == id && x.Status == MediaStatus.Ready, ct);
+        var now = DateTimeOffset.UtcNow;
+        var m = await _db.Attachments.AsNoTracking().SingleOrDefaultAsync(x => x.TenantId == tenant && x.Id == id && x.Status == MediaStatus.Ready
+            && (x.PurgeAfter == null || x.PurgeAfter > now), ct);
         return m == null ? null : new MediaInput(m.Id, m.Mime, await _media.ForProcessing(m));
     }
 
