@@ -5,6 +5,7 @@ import type { Identity, Me, Order } from '../lib/types';
 import { Dialog, Tag } from '../ui/kit';
 import { day, isoDay, stamp, time, window_, WO } from '../ui/labels';
 import { OrderPage } from './OrderPage';
+import { useRemovals } from './Removed';
 import { SyncPage } from './SyncPage';
 import { Ctx, useOrders } from './store';
 
@@ -51,6 +52,7 @@ export function TechApp({ who, me, onLogout, onNeedLogin }: { who: Identity; me:
         {sync.phase === 'login' && <div className="banner row between" role="alert"><span>{sync.message}</span><button className="btn" onClick={() => onNeedLogin(sync.message ?? '')}>Đăng nhập</button></div>}
         {sync.phase === 'error' && <div className="banner bad" role="alert">{sync.message}</div>}
         {attention > 0 && page.at !== 'sync' && <div className="banner bad row between" role="alert"><span>{attention} mục cần bạn xử lý</span><button className="btn" onClick={() => setPage({ at: 'sync' })}>Xem</button></div>}
+        {page.at !== 'sync' && <LossBanner see={() => setPage({ at: 'sync' })} />}
         {page.at === 'today' && <Today open={(id) => setPage({ at: 'order', id })} loaded={sync.lastAt !== null} />}
         {page.at === 'order' && <OrderPage id={page.id} back={() => setPage({ at: 'today' })} />}
         {page.at === 'sync' && <SyncPage open={(id) => setPage({ at: 'order', id })} />}
@@ -66,6 +68,11 @@ export function TechApp({ who, me, onLogout, onNeedLogin }: { who: Identity; me:
       )}
     </Ctx.Provider>
   );
+}
+
+function LossBanner({ see }: { see: () => void }) {
+  const n = useRemovals().length;
+  return n > 0 && <div className="banner bad row between" role="alert"><span>{n} phiếu có nội dung ghi âm chưa gửi đã bị bỏ</span><button className="btn" onClick={see}>Xem phiếu nào</button></div>;
 }
 
 function Today({ open, loaded }: { open: (id: string) => void; loaded: boolean }) {

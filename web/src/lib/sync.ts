@@ -16,6 +16,10 @@ const independentField = (f: ReviewField) => f.suggestedFrom === 'none' || f.sug
 export const audioRejected = (i: OutboxItem) => i.error?.code === 'audio_unavailable'
   || (i.payload.kind === 'audio' && i.error?.code === 'consent_required');
 
+/** Nội dung chưa tới máy chủ đã bị bỏ khỏi máy. Chỉ giữ số lượng và loại, không giữ nội dung. */
+export interface Loss { reviews: number; notes: number; audio: number; kinds: string[] }
+export interface Removal extends Loss { workOrderId: string; code: string | null }
+
 const uid = () => crypto.randomUUID();
 const BATCH = 40;
 const BOOTSTRAP_VERSION = 6; // Làm sạch cả phiếu đã bị gỡ nhưng còn mục cần xử lý trên máy cũ.
@@ -91,7 +95,8 @@ export class FieldStore {
           throw new Error('Bản ghi không còn khả dụng. Hãy kiểm tra lại các trường.');
       }
       const op = await this.queueOp(s.order, items, type, payload);
-      if (type === 'consent.withdraw') await this.cleanAudio(workOrderId);
+      // Hộp xác nhận đã nêu số nội dung bị xóa nên không báo lại lần nữa.
+      if (type === 'consent.withdraw') await this.cleanAudio(workOrderId, false, true);
       return op;
     });
     void this.sync();
@@ -147,8 +152,9 @@ export class FieldStore {
   }
 
   /** Cùng giao dịch với lệnh rút, kết quả từ chối hoặc thay đổi phiếu.
-   * Không cần chờ pull thành công để dọn dữ liệu đã biết là không còn được dùng. */
-  private async cleanAudio(id: string, archived = false) {
+   * Không cần chờ pull thành công để dọn dữ liệu đã biết là không còn được dùng.
+   * Trả về phần chưa tới máy chủ bị bỏ, và lưu lại để báo trên giao diện trừ khi người dùng đã được hỏi. */
+  private async cleanAudio(id: string, archived = false, told = false): Promise<Loss> {
     const { orders, outbox, files } = this.db;
     const stored = await orders.get(id);
     archived ||= !!stored?.revoked;
@@ -183,17 +189,24 @@ export class FieldStore {
       if (archived && i.type === 'consent.record' && i.payload.purpose === 'audio' && !consents.has(i.payload.id)) removed.add(i.id);
     }
 
+    const loss: Loss = { reviews: 0, notes: 0, audio: 0, kinds: [] };
+    // Bản ghi do chính người dùng rút trên máy này là yêu cầu xóa, không phải mất dữ liệu.
+    const requested = new Set(withdrawals.map((i) => i.payload.consentId));
+    for (const i of items)
+      if (removed.has(i.id) && i.kind === 'media' && i.status !== 'applied' && !requested.has(i.payload.consentId)) loss.audio++;
+
     // Không còn mã lượt hay nguồn trên note.add cũ. Chỉ loại trường mơ hồ nếu
     // phiếu có lượt dùng âm thanh đã thu hồi, hoặc máy chủ xác nhận rủi ro này.
     const affected = order ? order.runs.some((r) => r.audioAttachmentId && (archived || runs.has(r.id))) : archived;
     for (const i of items) {
       if (!legacyNote(i) || (!affected && i.error?.code !== 'legacy_voice_unverified')) continue;
       removed.add(i.id);
-      if (i.status !== 'applied' && !order?.notes.some((n) => n.id === i.payload.id))
-        await this.db.set('removedLegacyNote', true);
+      if (i.status !== 'applied' && !order?.notes.some((n) => n.id === i.payload.id)) {
+        loss.notes++;
+        loss.kinds.push(String(i.payload.kind));
+      }
     }
 
-    let removedReview = false;
     const replacements = new Map<string, string>();
     for (const i of items) {
       if (i.type !== 'extraction.review' || (!archived && !runs.has(i.payload.runId))) continue;
@@ -217,7 +230,11 @@ export class FieldStore {
         return source === 'imageOcr' || source === 'manual';
       });
       if (safe.length === fields.length && !audioRejected(i)) continue;
-      if (i.status !== 'applied') removedReview = true;
+      if (i.status !== 'applied') {
+        const dropped = safe.length === fields.length ? fields : fields.filter((f) => !safe.includes(f));
+        loss.reviews += dropped.length;
+        loss.kinds.push(...dropped.map((f) => f.kind));
+      }
       if (!safe.length || safe.length === fields.length) {
         removed.add(i.id);
         continue;
@@ -233,7 +250,7 @@ export class FieldStore {
         i.attempts = 0;
       }
     }
-    if (removedReview) await this.db.set('removedVoiceReview', true);
+    if (!told) await this.reportLoss(id, order?.code ?? null, loss);
     await outbox.bulkDelete(items.filter((i) => removed.has(i.id)).map((i) => i.seq!));
     const remaining = items.filter((i) => !removed.has(i.id));
     for (const i of remaining) {
@@ -250,6 +267,39 @@ export class FieldStore {
       const clean = hideWithdrawnVoice(project(order, withdrawals), archived, audio);
       await orders.put({ id, order: clean, revoked: archived ? 1 : 0 });
     }
+    return loss;
+  }
+
+  /** Cộng dồn theo phiếu và giữ tới khi người dùng xác nhận đã đọc, kể cả khi phiếu đã rời khỏi máy. */
+  private async reportLoss(workOrderId: string, code: string | null, loss: Loss) {
+    if (!loss.reviews && !loss.notes && !loss.audio) return;
+    const all = await this.removals();
+    const old = all.find((r) => r.workOrderId === workOrderId);
+    const next: Removal = {
+      workOrderId, code: code ?? old?.code ?? null, reviews: loss.reviews + (old?.reviews ?? 0), notes: loss.notes + (old?.notes ?? 0),
+      audio: loss.audio + (old?.audio ?? 0), kinds: [...new Set([...(old?.kinds ?? []), ...loss.kinds])],
+    };
+    await this.db.set('removals', [...all.filter((r) => r !== old), next]);
+  }
+  removals = async () => (await this.db.get<Removal[]>('removals')) ?? [];
+  acknowledge(workOrderId: string) {
+    return this.db.transaction('rw', this.db.meta, async () => this.db.set('removals', (await this.removals()).filter((r) => r.workOrderId !== workOrderId)));
+  }
+
+  /** Số nội dung sẽ mất nếu rút đồng ý lúc này. Chạy thử đúng bước dọn rồi hủy giao dịch, nên con số luôn khớp với việc xóa thật. */
+  async withdrawalLoss(workOrderId: string, consentId: string): Promise<Loss> {
+    const dryRun = new Error('Chỉ đếm, không ghi.');
+    let loss: Loss = { reviews: 0, notes: 0, audio: 0, kinds: [] };
+    try {
+      await this.db.transaction('rw', this.db.orders, this.db.outbox, this.db.files, this.db.meta, async () => {
+        const s = await this.db.orders.get(workOrderId);
+        if (!s) return;
+        await this.queueOp(s.order, await this.db.outbox.where({ workOrderId }).toArray(), 'consent.withdraw', { workOrderId, consentId });
+        loss = await this.cleanAudio(workOrderId, false, true);
+        throw dryRun; // Dexie hủy mọi thay đổi trong giao dịch khi có lỗi.
+      });
+    } catch (e) { if (e !== dryRun) throw e; }
+    return loss;
   }
 
   private async repairQueuedWithdrawals() {
@@ -501,7 +551,8 @@ export class FieldStore {
     }
   }
 
-  /** Áp thay đổi và con trỏ trong một giao dịch. Phiếu bị thu hồi mà còn dữ liệu chưa gửi thì giữ lại để người dùng quyết định. */
+  /** Áp thay đổi và con trỏ trong một giao dịch. Phiếu bị thu hồi mà còn dữ liệu chưa gửi thì giữ lại để người dùng quyết định,
+   * trừ dữ liệu ghi âm: phần này bị xóa và được báo theo phiếu. */
   async receive(r: PullResult, full: boolean, requestedAt: number) {
     const { orders, outbox, files, meta } = this.db;
     await this.db.transaction('rw', orders, outbox, files, meta, async () => {

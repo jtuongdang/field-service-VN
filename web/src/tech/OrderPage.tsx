@@ -3,9 +3,10 @@ import { useState } from 'react';
 import { clean, decimal, parseMeasure } from '../lib/canonical';
 import { blocked } from '../lib/project';
 import type { Attachment, ChecklistItem, ChecklistResult, Order } from '../lib/types';
-import { Dialog, Field, PaperDialog, Tag, type PaperKind } from '../ui/kit';
+import { Dialog, Field, PaperDialog, Tag, warn, type PaperKind } from '../ui/kit';
 import { COVER, money, NOTE, qty, QUOTE, SERVICE, SNAP, stamp, time, window_, WO } from '../ui/labels';
 import { AcceptDialog } from './Accept';
+import { kindNames, Removed } from './Removed';
 import { PhotoDialog, ReviewDialog, SpeakDialog } from './Capture';
 import { saved, useDraft, useFileUrl, useStore } from './store';
 
@@ -23,6 +24,14 @@ export function OrderPage({ id, back }: { id: string; back: () => void }) {
   const o = data.order;
   if (!o) return <main><p className="panel">Phiếu không còn trên máy.</p><button className="btn" onClick={back}>Về danh sách</button></main>;
   const send = (type: string, payload: Record<string, unknown>, msg?: string) => saved(() => store.enqueue(id, type, { workOrderId: id, ...payload }), msg);
+  const withdraw = async (consentId: string) => {
+    const loss = await store.withdrawalLoss(id, consentId).catch((e) => { warn(e); return null; });
+    if (!loss) return;
+    const n = loss.reviews + loss.notes;
+    if (confirm('Rút đồng ý và xóa bản ghi âm trên máy chủ? Ghi chú đã duyệt và đã tới máy chủ vẫn được giữ.'
+      + (n ? `\n\n${n} ghi chú (${kindNames(loss.kinds)}) chưa tới máy chủ và sẽ bị xóa. Muốn giữ, bấm Hủy rồi đồng bộ trước khi rút.` : '')))
+      await send('consent.withdraw', { consentId }, 'Đã ghi rút đồng ý trên máy');
+  };
   const working = o.status === 'InProgress' && !data.revoked;
   const waiting = (o.status === 'WaitingApproval' || o.status === 'WaitingParts') && !data.revoked;
   const missing = o.checklist.items.filter((i) => i.required && !o.results.some((r) => r.itemKey === i.key));
@@ -41,6 +50,7 @@ export function OrderPage({ id, back }: { id: string; back: () => void }) {
         {o.description && <p>{o.description}</p>}
       </div>
       {data.revoked && <p className="note bad">Phiếu không còn được giao cho bạn. Dữ liệu chưa gửi vẫn nằm ở mục Đồng bộ.</p>}
+      <Removed only={id} />
       {data.stuck > 0 && <p className="note wait">{data.stuck} mục chưa được máy chủ nhận nên chưa hiện ở đây. Xem mục Đồng bộ.</p>}
       {o.safetyStop && <p className="note bad"><strong>Đang dừng vì an toàn.</strong> {o.safetyNote} Điều phối gỡ dừng sau khi xác minh.</p>}
       {o.waitReason && waiting && <p className="note wait">Đang chờ: {o.waitReason}</p>}
@@ -117,7 +127,7 @@ export function OrderPage({ id, back }: { id: string; back: () => void }) {
         <section className="panel"><h2>Đồng ý ghi âm</h2>
           <ul className="stack">{o.consents.filter((c) => c.granted).map((c) => (
             <li key={c.id} className="row between"><span>{c.subjectName}<br /><span className="small soft num">{c.withdrawnAt ? `Đã rút ${stamp(c.withdrawnAt)}, bản ghi sẽ bị xóa` : `Đồng ý ${stamp(c.recordedAt)}`}</span></span>
-              {!c.withdrawnAt && <button className="btn" onClick={() => { if (confirm('Rút đồng ý và xóa bản ghi âm trên máy chủ? Ghi chú đã duyệt vẫn được giữ.')) void send('consent.withdraw', { consentId: c.id }, 'Đã ghi rút đồng ý trên máy'); }}>Rút đồng ý</button>}</li>))}</ul>
+              {!c.withdrawnAt && <button className="btn" onClick={() => void withdraw(c.id)}>Rút đồng ý</button>}</li>))}</ul>
         </section>
       )}
 

@@ -313,7 +313,14 @@ for (const skew of [-30_000, 0]) test(`từ chối gợi ý sau khi máy khác r
   await expect.poll(async () => (await localData(a, id)).queue).toEqual([]);
   expect(sql(`select count(*) from field_evidence where work_order_id='${id}'`)).toBe('0');
   await a.reload();
-  await a.getByRole('navigation').getByRole('button', { name: /Đồng bộ/ }).click();
+  // Báo ngay trên phiếu và ở dải cảnh báo, không chỉ trong trang Đồng bộ.
+  const code = sql(`select code from work_orders where id='${id}'`);
+  const notice = a.getByRole('status').filter({ hasText: `Phiếu ${code}` });
+  await expect(notice).toContainText('triệu chứng');
+  await a.getByRole('navigation').getByRole('button', { name: 'Hôm nay' }).click();
+  await expect(a.getByRole('alert').filter({ hasText: '1 phiếu có nội dung ghi âm chưa gửi đã bị bỏ' })).toBeVisible();
+  await a.getByRole('button', { name: 'Xem phiếu nào' }).click();
+  await expect(notice).toBeVisible();
   await expect(a.getByRole('heading', { name: 'Đang chờ gửi' })).toBeVisible();
   await expect(a.getByText(/Đã dọn gợi ý từ bản ghi/)).toBeVisible();
   await expect(a.getByText(symptom, { exact: false })).toHaveCount(0);
@@ -322,6 +329,9 @@ for (const skew of [-30_000, 0]) test(`từ chối gợi ý sau khi máy khác r
   const local = await localData(a, id);
   expect(local.snapshot).not.toContain(symptom);
   expect(local.queue).toEqual([]);
+  await a.getByRole('button', { name: 'Đã hiểu' }).click();
+  await expect(notice).toHaveCount(0);
+  await expect(a.getByText('Mọi dữ liệu đã tới máy chủ.')).toBeVisible();
 });
 
 test('lưu phần đã gõ sau khi máy khác duyệt rồi rút chỉ giữ ghi chú độc lập', async ({ browser }) => {
@@ -501,4 +511,52 @@ test('mất phản hồi duyệt rồi rút không gửi trùng ghi chú hoặc 
   expect(sql(`select withdrawn_at is not null from consents where work_order_id='${id}'`)).toBe('t');
   expect(sql(`select text from field_evidence where work_order_id='${id}' and source='manual'`)).toBe('Ghi tay đã tới máy chủ');
   expect(sql(`select count(*) from field_evidence where work_order_id='${id}' and source='ai-reviewed'`)).toBe('2');
+});
+
+test('rút đồng ý khi còn ghi chú chưa gửi nêu rõ số lượng, bấm Hủy thì giữ nguyên', async ({ browser }) => {
+  const { page, ctx } = await job(browser, 'Rút khi còn ghi chú chưa gửi');
+  const card = await suggested(page);
+  await ctx.setOffline(true);
+  await card.click();
+  const dialog = page.getByRole('dialog');
+  const symptom = await dialog.getByLabel('Triệu chứng').inputValue();
+  await dialog.getByRole('checkbox').check();
+  await dialog.getByRole('button', { name: 'Lưu vào phiếu' }).click();
+  await expect(dialog).toHaveCount(0);
+  const saved = page.getByRole('listitem').filter({ hasText: symptom });
+  await expect(saved).toBeVisible();
+
+  let asked = '';
+  page.once('dialog', (d) => { asked = d.message(); void d.dismiss(); });
+  await page.getByRole('button', { name: 'Rút đồng ý' }).click();
+  await expect.poll(() => asked).toMatch(/2 ghi chú \(triệu chứng, mã lỗi\) chưa tới máy chủ và sẽ bị xóa/);
+  await expect(saved).toBeVisible();
+  page.once('dialog', (d) => void d.accept());
+  await page.getByRole('button', { name: 'Rút đồng ý' }).click();
+  await expect(page.getByText('bản ghi sẽ bị xóa')).toBeVisible();
+  await expect(saved).toHaveCount(0);
+});
+
+test('ghi chú tự gõ từ bản cũ trên phiếu không có ghi âm vẫn đọc và xuất được khi bị từ chối', async ({ browser }) => {
+  const { page, ctx, id } = await job(browser, 'Ghi chú cũ không có ghi âm');
+  await sync(page);
+  await ctx.setOffline(true);
+  await page.evaluate(async (workOrderId) => {
+    const name = (await indexedDB.databases()).find((d) => d.name?.startsWith('fsvn-'))!.name!;
+    const db = await new Promise<IDBDatabase>((resolve) => { const r = indexedDB.open(name); r.onsuccess = () => resolve(r.result); });
+    const tx = db.transaction('outbox', 'readwrite');
+    tx.objectStore('outbox').add({
+      id: crypto.randomUUID(), workOrderId, kind: 'op', type: 'note.add', status: 'attention', capturedAt: new Date().toISOString(), after: [], attempts: 1, baseVersion: null, appliedAt: null,
+      error: { status: 'forbidden', code: 'forbidden', message: 'Phiếu không còn được giao cho bạn.', detail: null },
+      payload: { workOrderId, id: crypto.randomUUID(), kind: 'symptom', text: 'Quạt kêu to khi khởi động' },
+    });
+    await new Promise<void>((resolve) => { tx.oncomplete = () => resolve(); });
+    db.close();
+  }, id);
+  await page.getByRole('navigation').getByRole('button', { name: 'Hôm nay' }).click();
+  await page.getByRole('navigation').getByRole('button', { name: /Đồng bộ/ }).click();
+  await expect(page.getByText('Quạt kêu to khi khởi động')).toBeVisible();
+  const download = page.waitForEvent('download');
+  await page.getByRole('button', { name: 'Xuất ra tệp' }).click();
+  expect((await download).suggestedFilename()).toContain('note.add');
 });

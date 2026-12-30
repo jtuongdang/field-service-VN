@@ -415,6 +415,63 @@ describe('hàng đợi ngoại tuyến', () => {
     expect((await box())[1]!.baseVersion).toBe(2);
   });
 
+  const voiceOrder = () => {
+    const at = new Date().toISOString(), source = { kind: 'transcript', evidenceId: 'a', excerpt: 'x' };
+    return order({
+      status: 'InProgress',
+      consents: [{ id: 'c', purpose: 'audio', subjectName: 'KT', granted: true, noticeVersion: 'v1', recordedAt: at, withdrawnAt: null }],
+      attachments: [{ id: 'a', kind: 'audio', mime: 'audio/wav', size: 8, sha256: '', caption: null, inReport: false, consentId: 'c', status: 'Ready', rejectReason: null, capturedAt: at }],
+      runs: [{ id: 'r', captureId: 'k', workOrderId: id, audioAttachmentId: 'a', imageAttachmentId: null, manualText: null, status: 'NeedsReview', provider: 't', providerVersion: '1', isFixture: true,
+        transcript: 'máy rung', ocrText: null, warnings: [], createdAt: at,
+        draft: { schemaVersion: 1, symptom: { value: 'rung', source }, assetSerial: null, errorCode: { value: 'E3', source }, suggestedMaterials: [], needsReview: true } }],
+    });
+  };
+  const approve = () => store.enqueue(id, 'extraction.review', { workOrderId: id, runId: 'r', fields: [
+    { noteId: 'n1', kind: 'symptom', value: 'rung', suggestedFrom: 'transcript' }, { noteId: 'n2', kind: 'errorCode', value: 'E3', suggestedFrom: 'transcript' },
+    { noteId: 'n3', kind: 'note', value: 'tự ghi', suggestedFrom: 'none' }] });
+
+  it('đếm trước ghi chú sẽ mất khi rút đồng ý mà không thay đổi dữ liệu, rồi xóa đúng số đó', async () => {
+    server.online = false;
+    await store.db.orders.put({ id, order: voiceOrder(), revoked: 0 });
+    expect(await store.withdrawalLoss(id, 'c')).toEqual({ reviews: 0, notes: 0, audio: 0, kinds: [] });
+    await approve();
+    await settle();
+    const before = [await box(), await store.db.orders.toArray(), await store.db.meta.toArray()];
+    expect(await store.withdrawalLoss(id, 'c')).toEqual({ reviews: 2, notes: 0, audio: 0, kinds: ['symptom', 'errorCode'] });
+    expect([await box(), await store.db.orders.toArray(), await store.db.meta.toArray()]).toEqual(before);
+    await store.enqueue(id, 'consent.withdraw', { workOrderId: id, consentId: 'c' });
+    expect((await store.view(id))!.notes.map((n) => n.text)).toEqual(['tự ghi']);
+    // Người dùng đã được hỏi trước khi rút nên không báo lại.
+    expect(await store.removals()).toEqual([]);
+  });
+
+  it('báo theo phiếu khi máy khác rút đồng ý làm mất ghi chú chưa gửi, cộng dồn và giữ tới khi xác nhận', async () => {
+    server.online = false;
+    const cached = voiceOrder();
+    await store.db.orders.put({ id, order: cached, revoked: 0 });
+    await approve();
+    const gone = { ...cached, consents: [{ ...cached.consents[0]!, withdrawnAt: new Date().toISOString() }] };
+    await store.receive({ cursor: 'c3', catalog: null, workOrders: [gone] }, false, Date.now());
+    const first = { workOrderId: id, code: cached.code, reviews: 2, notes: 0, audio: 0, kinds: ['symptom', 'errorCode'] };
+    expect(await store.removals()).toEqual([first]);
+    await store.receive({ cursor: 'c4', catalog: null, workOrders: [gone] }, false, Date.now());
+    expect(await store.removals()).toEqual([first]);
+    await store.recordAudio(id, new ArrayBuffer(8), { mime: 'audio/wav', subjectName: 'KT', noticeVersion: 'v1' });
+    await store.receive({ cursor: 'c5', catalog: null, workOrders: [], tombstones: [id] }, false, Date.now());
+    expect(await store.removals()).toEqual([{ ...first, audio: 1 }]);
+    await store.acknowledge(id);
+    expect(await store.removals()).toEqual([]);
+  });
+
+  it('báo bản ghi chưa gửi bị xóa kể cả khi phiếu đã rời khỏi máy', async () => {
+    server.online = false;
+    await store.recordAudio(id, new ArrayBuffer(8), { mime: 'audio/wav', subjectName: 'KT', noticeVersion: 'v1' });
+    await store.receive({ cursor: 'c3', catalog: null, workOrders: [], tombstones: [id] }, false, Date.now());
+    expect(await store.db.orders.get(id)).toBeUndefined();
+    expect(await store.db.files.count()).toBe(0);
+    expect(await store.removals()).toEqual([{ workOrderId: id, code: order().code, reviews: 0, notes: 0, audio: 1, kinds: [] }]);
+  });
+
   it('trình duyệt chưa có AbortSignal.any vẫn gửi được bản ghi âm và các mục phía sau', async () => {
     const any = Object.getOwnPropertyDescriptor(AbortSignal, 'any')!;
     Object.defineProperty(AbortSignal, 'any', { ...any, value: undefined });

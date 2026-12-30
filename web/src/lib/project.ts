@@ -5,6 +5,9 @@ import type { Attachment, ChecklistResult, Material, Observation, Order } from '
 export const legacyNote = (i: OutboxItem) => i.type === 'note.add' && i.payload.manualEntry !== true
   && ['symptom', 'serial', 'errorCode'].includes(String(i.payload.kind));
 
+/** Chỉ nghi ngờ nguồn khi phiếu có lượt trích xuất từ âm thanh. Trên phiếu khác, ghi chú cũ chắc chắn là nhập tay. */
+export const ambiguousNote = (i: OutboxItem, o: Order | undefined) => legacyNote(i) && (!o || o.runs.some((r) => r.audioAttachmentId));
+
 /** Phiếu cũ thiếu liên kết giữa tệp và đồng ý. Khi đã rút, phải đợi bản mới
  * từ máy chủ trước khi hiển thị lại nguồn chưa xác định. */
 export function unlinkedVoice(o: Order): Set<string> {
@@ -31,7 +34,7 @@ export function apply(o: Order, i: OutboxItem): Order {
     case 'wo.amend':
       return { ...next, status: 'InProgress', snapshots: o.snapshots.map((s) => ({ ...s, status: 'Superseded' as const })) };
     case 'note.add':
-      if (legacyNote(i) && o.runs.some((r) => r.audioAttachmentId)) return o;
+      if (ambiguousNote(i, o)) return o;
       return { ...next, notes: [...o.notes, { id: p.id, kind: p.kind, text: p.text, source: 'manual', localRecordedAt: i.capturedAt, receivedAt: null }] };
     case 'checklist.set': {
       const old = o.results.find((r) => r.itemKey === p.itemKey);
