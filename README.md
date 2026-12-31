@@ -18,11 +18,11 @@ English | [Tiếng Việt](#tiếng-việt)
 
 ## Demo
 
-![Silent preview: the signal drops, the app reloads with nothing lost, the customer signs offline, and the record is confirmed once back online](docs/demo/preview.gif)
+![Silent preview: the signal drops, the app reloads with nothing lost, the queued work is sent once back online, the customer signs, and the accountant gets the record](docs/demo/preview.gif)
 
-[Download the full video](docs/demo/FieldService-VN-demo.mp4?raw=true) (2 min 41 s, 9 MB, Vietnamese narration, [subtitles](docs/demo/FieldService-VN-demo.vi.srt)) or the [41-second vertical cut](docs/demo/FieldService-VN-demo-vertical.mp4?raw=true) (5 MB).
+[Download the full video](docs/demo/FieldService-VN-demo.mp4?raw=true) (47 s, 10 MB, Vietnamese narration, [subtitles](docs/demo/FieldService-VN-demo.vi.srt)) or the [vertical version](docs/demo/FieldService-VN-demo-vertical.mp4?raw=true) (9 MB).
 
-It follows one repair, from the first call to the accountant's desk. The screens come from the real app, running in Chrome on a computer with made-up data. The suggested error code in the video is labelled sample data, not real speech recognition.
+It follows one repair, from the first call to the accountant's desk. The screens come from the real app, running in Chrome on a computer with made-up data.
 
 ---
 
@@ -226,9 +226,9 @@ field-service-VN/
 
 ### Video demo
 
-[Tải video đầy đủ](docs/demo/FieldService-VN-demo.mp4?raw=true) (2 phút 41 giây, 9 MB, có [phụ đề](docs/demo/FieldService-VN-demo.vi.srt)) hoặc [bản dọc 41 giây](docs/demo/FieldService-VN-demo-vertical.mp4?raw=true) (5 MB).
+[Tải video đầy đủ](docs/demo/FieldService-VN-demo.mp4?raw=true) (47 giây, 10 MB, có [phụ đề](docs/demo/FieldService-VN-demo.vi.srt)) hoặc [bản dọc](docs/demo/FieldService-VN-demo-vertical.mp4?raw=true) (9 MB).
 
-Video kể trọn một ca sửa, từ lúc khách báo lỗi tới lúc hồ sơ về kế toán. Màn hình là ứng dụng thật chạy trên Chrome máy tính với dữ liệu giả. Phần gợi ý mã lỗi trong video là dữ liệu mẫu có nhãn, không phải nhận giọng nói thật.
+Video kể trọn một ca sửa, từ lúc khách báo lỗi tới lúc hồ sơ về kế toán. Màn hình là ứng dụng thật chạy trên Chrome máy tính với dữ liệu giả.
 
 ### Tổng quan
 
