@@ -1,173 +1,55 @@
 1
-00:00:00,700 --> 00:00:02,385
-Điều hòa kho báo lỗi.
+00:00:00,120 --> 00:00:02,578
+Điều hòa kho hỏng, thợ vào tới nơi thì mất sóng?
 
 2
-00:00:02,465 --> 00:00:05,310
-Khách nhắn một nơi, thợ gửi ảnh một nẻo,
+00:00:02,628 --> 00:00:04,779
+Giấy tờ để một nơi, ảnh chụp để một nẻo.
 
 3
-00:00:05,310 --> 00:00:08,524
-tới lúc làm hồ sơ lại ngồi lục từng tin.
+00:00:04,829 --> 00:00:07,388
+Phần mềm FieldService đưa cả ca sửa vào một phiếu.
 
 4
-00:00:08,604 --> 00:00:10,760
-Đội mình có từng vậy không?
+00:00:07,549 --> 00:00:10,105
+Khách vừa báo lỗi, văn phòng mở phiếu và hẹn giờ ngay.
 
 5
-00:00:10,960 --> 00:00:14,629
-Xem thử một ca sửa chạy
-trọn trên FieldService.
+00:00:11,199 --> 00:00:13,552
+Giao nhầm thợ chưa có chứng chỉ, phần mềm nhắc liền.
 
 6
-00:00:16,700 --> 00:00:21,648
-7 giờ 40, kho lạnh báo
-máy số 1 lỗi E3, có rung.
+00:00:14,949 --> 00:00:17,314
+Thợ mở điện thoại là biết đi đâu, sửa máy nào.
 
 7
-00:00:21,728 --> 00:00:25,786
-Điều phối mở phiếu,
-chọn đúng máy, hẹn 8 giờ.
+00:00:17,466 --> 00:00:20,428
+Vào kho mất sóng, vẫn ghi âm, chụp ảnh, nhập số đo bình thường.
 
 8
-00:00:27,886 --> 00:00:32,222
-Giao nhầm người chưa có chứng chỉ
-môi chất, phần mềm nhắc ngay.
+00:00:21,316 --> 00:00:23,866
+Lỡ ứng dụng tải lại, dữ liệu vẫn còn nguyên trên máy.
 
 9
-00:00:32,522 --> 00:00:35,908
-Đổi sang thợ có chứng chỉ, vậy là xong.
+00:00:24,033 --> 00:00:26,590
+Có sóng trở lại, ứng dụng tự gửi hết về văn phòng.
 
 10
-00:00:37,700 --> 00:00:39,906
-Phiếu về thẳng điện thoại của thợ.
+00:00:27,783 --> 00:00:30,335
+Cần thay đồ, khách xem giá rồi đồng ý ngay tại chỗ.
 
 11
-00:00:39,986 --> 00:00:43,261
-Mấy giờ, ở đâu, máy nào, chạy gas gì,
+00:00:31,433 --> 00:00:33,993
+Làm xong, khách xem biên bản rồi ký luôn trên màn hình.
 
 12
-00:00:43,261 --> 00:00:46,151
-vào cổng cần gì, có đủ hết.
+00:00:35,483 --> 00:00:38,701
+Kế toán mở ra là có biên bản để in, có dữ liệu làm hóa đơn.
 
 13
-00:00:48,700 --> 00:00:50,970
-Vào tới kho thì mất sóng.
+00:00:39,753 --> 00:00:42,909
+Từ lúc khách gọi tới lúc làm hồ sơ, tất cả nằm trong một phiếu.
 
 14
-00:00:51,070 --> 00:00:53,139
-Không sao, cứ làm.
-
-15
-00:00:53,439 --> 00:00:56,897
-Tay đang dính dầu thì bấm Nói rồi đọc:
-
-16
-00:00:56,897 --> 00:01:00,309
-máy số 1 kho A báo E3, rung nhẹ.
-
-17
-00:01:01,609 --> 00:01:04,091
-Chụp thêm một tấm trước khi tháo.
-
-18
-00:01:06,500 --> 00:01:09,007
-Lỡ ứng dụng tải lại giữa chừng?
-
-19
-00:01:09,707 --> 00:01:14,220
-Vẫn chưa có mạng, mà phiếu,
-ảnh với bản ghi âm còn nguyên.
-
-20
-00:01:16,433 --> 00:01:19,797
-Ra chỗ có sóng, dữ liệu tự gửi về.
-
-21
-00:01:19,897 --> 00:01:22,513
-Phần mềm gợi ý triệu chứng với mã lỗi,
-
-22
-00:01:22,513 --> 00:01:24,760
-kèm câu trích để thợ dò lại.
-
-23
-00:01:24,840 --> 00:01:27,177
-Chỗ nào không chắc thì để trống.
-
-24
-00:01:27,257 --> 00:01:29,523
-Thợ duyệt rồi mới vào phiếu.
-
-25
-00:01:31,333 --> 00:01:33,165
-Phải thay đệm chống rung.
-
-26
-00:01:33,245 --> 00:01:35,546
-Văn phòng lên giá, giám sát duyệt,
-
-27
-00:01:35,546 --> 00:01:38,211
-khách xem ngay trên máy của thợ.
-
-28
-00:01:39,111 --> 00:01:42,729
-399.600 đ, tính luôn thuế.
-
-29
-00:01:42,929 --> 00:01:45,130
-Khách gật thì mình mới thay.
-
-30
-00:01:46,733 --> 00:01:48,836
-Thay xong, chạy máy lại.
-
-31
-00:01:48,916 --> 00:01:54,383
-Dòng máy nén 12,5 A, gió ra 9,4 °C.
-
-32
-00:01:54,583 --> 00:01:57,960
-Còn thiếu mục bắt buộc thì
-chưa bấm hoàn thành được.
-
-33
-00:02:00,860 --> 00:02:04,159
-Khách xem lại biên bản rồi
-ký ngay trên màn hình,
-
-34
-00:02:04,159 --> 00:02:06,409
-dù trong kho vẫn mất sóng.
-
-35
-00:02:08,309 --> 00:02:13,057
-Có mạng lại, hệ thống dò đúng bản
-khách đã ký rồi mới xác nhận.
-
-36
-00:02:14,867 --> 00:02:17,102
-Bên kế toán mở lên là có đủ:
-
-37
-00:02:17,102 --> 00:02:20,717
-biên bản để in, dữ liệu để làm hóa đơn.
-
-38
-00:02:22,417 --> 00:02:25,709
-Còn xuất hóa đơn vẫn là việc của kế toán.
-
-39
-00:02:27,100 --> 00:02:28,721
-Sau này máy trở chứng,
-
-40
-00:02:28,721 --> 00:02:33,053
-mở lịch sử ra là biết lần
-trước hỏng gì, đã thay gì.
-
-41
-00:02:34,153 --> 00:02:38,787
-FieldService. Một phiếu,
-từ văn phòng tới hiện trường.
+00:00:42,959 --> 00:00:45,520
+Phần mềm FieldService VN: mất sóng, không mất việc.
